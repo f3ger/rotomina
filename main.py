@@ -5741,9 +5741,13 @@ async def update_api_status():
                 
                 for api_device in api_data.get("devices", []):
                     origin = api_device.get("origin", "").lower()
-                    # Try different matching approaches
-                    if (display_name and display_name in origin) or \
-                       (device_ip_for_matching and device_ip_for_matching in origin):
+                    # Split origin by ' • ' to isolate named parts (e.g. "prefix • devicename").
+                    # Use exact equality on parts to avoid substring false positives.
+                    # E.g. display_name "x96-1" must not match origin part "x96-10" / "x96-11".
+                    origin_parts = origin.split(" • ")
+                    # Try different matching approaches (exact match on origin parts)
+                    if (display_name and display_name in origin_parts) or \
+                       (device_ip_for_matching and device_ip_for_matching in origin_parts):
                         device_data = api_device
                         break
                 
