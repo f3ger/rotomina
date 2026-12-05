@@ -5744,10 +5744,18 @@ async def update_api_status():
                     # Split origin by ' • ' to isolate named parts (e.g. "prefix • devicename").
                     # Use exact equality on parts to avoid substring false positives.
                     # E.g. display_name "x96-1" must not match origin part "x96-10" / "x96-11".
-                    origin_parts = origin.split(" • ")
-                    # Try different matching approaches (exact match on origin parts)
-                    if (display_name and display_name in origin_parts) or \
-                       (device_ip_for_matching and device_ip_for_matching in origin_parts):
+                    origin_parts = [part.strip() for part in origin.split(" • ")]
+                    # Match device name against the second part (index 1), like Magisk:
+                    # (.origin | split(" • ")[1]) == $name
+                    # This avoids false positives when the prefix equals the device name.
+                    device_name_match = False
+                    if display_name and len(origin_parts) > 1:
+                        device_name_match = (display_name == origin_parts[1])
+                    # IP can appear in any part of origin
+                    ip_match = False
+                    if device_ip_for_matching:
+                        ip_match = (device_ip_for_matching in origin_parts)
+                    if device_name_match or ip_match:
                         device_data = api_device
                         break
                 
