@@ -1406,7 +1406,6 @@ def read_device_furtif_config(device_id: str) -> dict:
                 ("RotomCheckPgoForced", False),
                 ("RotomUsesCmds", False),
                 ("RotomIgnoreUnity", False),
-                ("RotomIgnoreDelays", False),
                 ("RotomUseRealPublicIp", False),
                 ("AttachOrSpawn", False),
             ]:
@@ -1453,7 +1452,6 @@ def read_device_furtif_config(device_id: str) -> dict:
             furtif_config["RotomCheckPgoForced"] = _bool("RotomCheckPgoForced")
             furtif_config["RotomUsesCmds"] = _bool("RotomUsesCmds")
             furtif_config["RotomIgnoreUnity"] = _bool("RotomIgnoreUnity")
-            furtif_config["RotomIgnoreDelays"] = _bool("RotomIgnoreDelays")
             furtif_config["RotomUseRealPublicIp"] = _bool("RotomUseRealPublicIp")
             furtif_config["AttachOrSpawn"] = _bool("AttachOrSpawn")
             furtif_config["RotomDelayLoader"] = _int("RotomDelayLoader", 20)
@@ -6536,7 +6534,6 @@ def save_device_rotom_config(
     RotomCheckPgoForced: str = Form("off"),
     RotomUsesCmds: str = Form("off"),
     RotomIgnoreUnity: str = Form("off"),
-    RotomIgnoreDelays: str = Form("off"),
     RotomUseRealPublicIp: str = Form("off"),
     PackageName: str = Form("com.nianticlabs.pokemongo"),
     DeviceMode: str = Form("spawn"),
@@ -6578,7 +6575,6 @@ def save_device_rotom_config(
         "RotomCheckPgoForced": RotomCheckPgoForced == "on",
         "RotomUsesCmds": RotomUsesCmds == "on",
         "RotomIgnoreUnity": RotomIgnoreUnity == "on",
-        "RotomIgnoreDelays": RotomIgnoreDelays == "on",
         "RotomUseRealPublicIp": RotomUseRealPublicIp == "on",
         "PackageName": PackageName,
         "AttachOrSpawn": AttachOrSpawn,
