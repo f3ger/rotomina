@@ -952,8 +952,10 @@
                 const max = device.workers_max;
                 if (online == null) return 'bg-gray-800 text-gray-400';
                 if (online === 0) return 'bg-red-900/50 text-red-400';
-                if (max != null && online < max) return 'bg-yellow-900/50 text-yellow-400';
-                return 'bg-green-900/50 text-green-400';
+                if (max == null || max <= 0 || online >= max) return 'bg-green-900/50 text-green-400';
+                // Yellow while less than 15% of the capacity is missing, red beyond that
+                const missingRatio = (max - online) / max;
+                return missingRatio < 0.15 ? 'bg-yellow-900/50 text-yellow-400' : 'bg-red-900/50 text-red-400';
             },
 
             formatRuntime(seconds) {
