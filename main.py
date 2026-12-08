@@ -1133,7 +1133,7 @@ _back_online_watchers = set()  # device ids with a watch_back_online() task runn
 
 async def watch_back_online(device_id: str, device_name: str, timeout: int = 300):
     """
-    After a manual restart, sends "Device Online" once the Rotom API reports the
+    After a manual restart or a PoGo update, sends "Device Online" once the Rotom API reports the
     device alive again. The device drops for a few seconds while restarting, which
     the status loop's 60s grace period hides, so the monitor never sees an
     offline -> online change and would never announce it.
@@ -3441,6 +3441,9 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
                 log("App started after update", device_ip, "UPDATE")
                 # Send success notification
                 await notify_update_installed(device_name, device_ip, "Pokemon GO", version)
+                # The status monitor skips devices while they update, so it never sees
+                # the drop/return: announce "Device Online" once the API reports it alive
+                asyncio.create_task(watch_back_online(device_ip, device_name))
             else:
                 log("Failed to start app after update", device_ip, "ERROR")
                 await notify_event(f"PoGo {version} installed on {device_name} but app failed to start",
