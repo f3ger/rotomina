@@ -5861,6 +5861,30 @@ async def perform_installations(device_ips: List[str], apk_path: Path, apk_type:
         update_in_progress = False
         current_progress = 0
 
+def _count_device_workers(api_data: dict, device_data: dict):
+    """
+    Counts the Rotom workers of a device: (allocated, connected), or (None, None)
+    when the API gives no worker list or the device was not found.
+    Works with both Rotom (camelCase) and RotomNG (snake_case) payloads.
+    """
+    workers = api_data.get("workers")
+    if not isinstance(workers, list) or not device_data:
+        return None, None
+    device_key = device_data.get("deviceId") or device_data.get("device_id")
+    device_origin = (device_data.get("origin") or "").strip().lower()
+    connected = allocated = 0
+    for worker in workers:
+        worker_device = worker.get("deviceId") or worker.get("device_id")
+        if device_key:
+            if worker_device != device_key:
+                continue
+        elif not device_origin or not (worker.get("origin") or "").strip().lower().startswith(device_origin):
+            continue
+        connected += 1
+        if worker.get("isAllocated", worker.get("is_allocated", False)):
+            allocated += 1
+    return allocated, connected
+
 # API Status Update - Optimized to reduce ADB calls
 async def update_api_status():
     """Periodically updates device status information from API with reduced ADB calls"""
@@ -5970,6 +5994,8 @@ async def update_api_status():
                 if new_mem_free == 0:
                     log("Memory=0 - device likely rebooting, skipping memory checks", device_id, "MONITOR")
                 
+                workers_allocated, workers_connected = _count_device_workers(api_data, device_data)
+
                 # Handle isAlive status with improved grace period logic
                 current_is_alive = current_cache.get("is_alive", False)
                 # Try RotomNG format first, then fallback to RotomNG legacy format
@@ -6064,6 +6090,8 @@ async def update_api_status():
                 device_status_cache[device_id] = {
                     "is_alive": is_alive,
                     "mem_free": mem_free,
+                    "workers_allocated": workers_allocated,
+                    "workers_connected": workers_connected,
                     "last_update": current_time,
                     "adb_status": adb_status,
                     "adb_error": adb_error,
@@ -6206,6 +6234,8 @@ async def get_status_data(apk_type: str = "google"):
             "mitm": details.get("mitm_version", "N/A"),
             "module": details.get("module_version", "N/A"),
             "mem_free": status.get("mem_free", 0),
+            "workers_allocated": status.get("workers_allocated"),
+            "workers_connected": status.get("workers_connected"),
             "last_update": status["last_update"],
             "control_enabled": dev.get("control_enabled", False),
             "in_update": in_update,
