@@ -969,6 +969,7 @@ async def start_discord_bot():
                     name = dev.get("display_name") or ip.split(":")[0]
                     if await optimized_app_start(ip, control_enabled):
                         await notify_apps_restarted(name, ip, "/restart command on Discord")
+                        asyncio.create_task(watch_back_online(ip, name))
                     else:
                         await notify_apps_restart_failed(name, ip, "/restart command on Discord")
                 await interaction.followup.send(f"✅ Restart triggered on {len(devices)} device(s).")
@@ -1114,6 +1115,54 @@ async def notify_update_downloaded(update_type: str, version: str):
     add_discord_event(f"{update_type} {version} downloaded")
     await update_discord_status_embed()
     await send_discord_webhook(f"{update_type} {version} downloaded and ready for installation", "Update Downloaded", DISCORD_COLOR_BLUE)
+
+_rotomina_started_at = time.time()
+
+async def notify_rotomina_started():
+    devices = load_config().get("devices", [])
+    add_discord_event("Rotomina started")
+    await send_discord_webhook(f"Rotomina started, monitoring {len(devices)} device(s)",
+                               "Rotomina Started", DISCORD_COLOR_GREEN)
+
+async def notify_rotomina_stopped():
+    uptime = format_runtime(time.time() - _rotomina_started_at)
+    await send_discord_webhook(f"Rotomina stopped after {uptime} of uptime, devices are no longer monitored",
+                               "Rotomina Stopped", DISCORD_COLOR_RED)
+
+_back_online_watchers = set()  # device ids with a watch_back_online() task running
+
+async def watch_back_online(device_id: str, device_name: str, timeout: int = 300):
+    """
+    After a manual restart, sends "Device Online" once the Rotom API reports the
+    device alive again. The device drops for a few seconds while restarting, which
+    the status loop's 60s grace period hides, so the monitor never sees an
+    offline -> online change and would never announce it.
+    """
+    device_id = format_device_id(device_id)
+    if device_id in _back_online_watchers:
+        return
+    _back_online_watchers.add(device_id)
+    started = time.time()
+    saw_drop = False
+    try:
+        while time.time() - started < timeout:
+            await asyncio.sleep(5)
+            status = device_status_cache.get(device_id) or {}
+            if status.get("offline_announced"):
+                # An offline was announced: the monitor sends the matching online itself
+                return
+            if not status.get("api_alive", status.get("is_alive", False)):
+                saw_drop = True
+                continue
+            # Alive: after a drop seen here, a drop seen between two of our checks,
+            # or (if the restart was too quick for the API to ever report it) 90s
+            if saw_drop or status.get("api_alive_changed", 0) > started or time.time() - started >= 90:
+                log("Back online after restart - notification sent", device_id, "MONITOR")
+                await notify_device_online(device_name, device_id)
+                return
+        log(f"Not back online {timeout}s after restart", device_id, "MONITOR")
+    finally:
+        _back_online_watchers.discard(device_id)
 
 async def notify_event(event_msg: str, webhook_msg: str, title: str, color: int = DISCORD_COLOR_BLUE):
     """Adds an event to the live status embed and sends it to the webhook."""
@@ -6025,6 +6074,10 @@ async def update_api_status():
                     "last_restart_time": current_cache.get("last_restart_time", 0),
                     "last_status_change": current_cache.get("last_status_change", 0),
                     "offline_announced": current_cache.get("offline_announced", False),
+                    # Raw API state, without the grace period: used to see the short drop
+                    # of a manual restart, which the grace period hides
+                    "api_alive": new_is_alive,
+                    "api_alive_changed": current_time if new_is_alive != current_cache.get("api_alive", new_is_alive) else current_cache.get("api_alive_changed", 0),
                     "last_details_check": current_cache.get("last_details_check", 0),
                     "runtime": current_runtime if current_runtime and current_runtime > 0 else None,
                     "last_runtime": device_runtimes[device_id]["last_runtime"] if device_runtimes[device_id]["last_runtime"] and device_runtimes[device_id]["last_runtime"] > 60 else current_cache.get("last_runtime")
@@ -6260,7 +6313,14 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(optimized_pogo_update_task())
     asyncio.create_task(optimized_device_monitoring())
     asyncio.create_task(start_discord_bot())
+    asyncio.create_task(notify_rotomina_started())
     yield
+    # Shutdown (Ctrl+C, docker stop, systemctl stop...): a hard kill (SIGKILL,
+    # crash, power loss) never reaches this point
+    try:
+        await asyncio.wait_for(notify_rotomina_stopped(), timeout=10)
+    except Exception as e:
+        log(f"Shutdown notification failed: {e}", None, "ERROR")
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key="CHANGE_ME_TO_A_SECURE_KEY")
@@ -7613,6 +7673,7 @@ async def restart_apps(request: Request, device_ip: str = Form(...)):
 
         if success:
             await notify_apps_restarted(display_name, device_id, "manual restart from web UI")
+            asyncio.create_task(watch_back_online(device_id, display_name))
         else:
             await notify_apps_restart_failed(display_name, device_id, "manual restart from web UI")
 

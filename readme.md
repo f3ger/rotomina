@@ -213,6 +213,7 @@ The bot posts embedded alerts to the configured notification channel for:
 
 | Event | Color |
 |-------|-------|
+| Rotomina started / stopped | 🟢 Green / 🔴 Red |
 | Device went offline | 🔴 Red |
 | Device back online | 🟢 Green |
 | Low memory — app restarted | 🟠 Orange |
