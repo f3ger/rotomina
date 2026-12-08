@@ -5863,19 +5863,81 @@ async def perform_installations(device_ips: List[str], apk_path: Path, apk_type:
 
 _workers_format_logged = set()
 
+# Key names (lowercase, without "_") meaning "workers connected/online" and
+# "workers in use", for the device-level worker fields of RotomNG
+_WORKERS_ONLINE_KEYS = ("workersconnected", "connectedworkers", "workersonline", "onlineworkers",
+                        "workersactive", "activeworkers", "workercount", "workerscount", "workers")
+_WORKERS_IN_USE_KEYS = ("workersinuse", "inuseworkers", "workersallocated", "allocatedworkers",
+                        "workersbusy", "busyworkers")
+
+def _as_count(value):
+    """Number of workers from an int, a numeric string or a list of workers."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    if isinstance(value, list):
+        return len(value)
+    return None
+
+def _device_level_workers(device_data: dict):
+    """
+    Reads the worker counts stored on the device entry itself:
+    (in_use, online), or None when the device has no such field.
+    Handles a plain count, a list of workers, or a dict such as
+    {"connected": 250, "in_use": 7}.
+    """
+    fields = {k.lower().replace("_", ""): v for k, v in device_data.items()}
+    online = in_use = None
+
+    for key in _WORKERS_ONLINE_KEYS:
+        if key in fields:
+            value = fields[key]
+            if isinstance(value, dict):
+                sub = {k.lower().replace("_", ""): v for k, v in value.items()}
+                for sub_key in ("connected", "online", "active", "count", "total"):
+                    if sub_key in sub and _as_count(sub[sub_key]) is not None:
+                        online = _as_count(sub[sub_key])
+                        break
+                for sub_key in ("inuse", "allocated", "busy"):
+                    if sub_key in sub and _as_count(sub[sub_key]) is not None:
+                        in_use = _as_count(sub[sub_key])
+                        break
+            else:
+                online = _as_count(value)
+            if online is not None:
+                break
+
+    for key in _WORKERS_IN_USE_KEYS:
+        if key in fields and _as_count(fields[key]) is not None:
+            in_use = _as_count(fields[key])
+            break
+
+    if online is None:
+        return None
+    return (in_use if in_use is not None else online), online
+
 def _count_device_workers(api_data: dict, device_data: dict):
     """
     Counts the Rotom workers of a device: (allocated, connected), or (None, None)
     when the API gives no worker list or the device was not found.
     Works with both Rotom (camelCase) and RotomNG (snake_case) payloads.
     """
+    if not device_data:
+        return None, None
+    # RotomNG: the worker count is a field of the device itself
+    device_level = _device_level_workers(device_data)
+    if device_level is not None:
+        return device_level
     workers = api_data.get("workers")
-    if not isinstance(workers, list) or not device_data:
+    if not isinstance(workers, list):
         if device_data and not _workers_format_logged:
             # Logged once, to find where this Rotom version puts its workers
             _workers_format_logged.add(True)
-            log(f"No worker list found in Rotom API - top-level keys: {list(api_data.keys())}, "
-                f"device keys: {list(device_data.keys())}", None, "API")
+            log(f"No worker data found in Rotom API - top-level keys: {list(api_data.keys())}, "
+                f"device fields: { {k: v for k, v in device_data.items() if not isinstance(v, (dict, list))} }", None, "API")
         return None, None
     device_key = device_data.get("deviceId") or device_data.get("device_id")
     device_origin = (device_data.get("origin") or "").strip().lower()
