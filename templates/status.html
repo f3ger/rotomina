@@ -308,7 +308,7 @@
                         </th>
                         <th scope="col"
                             class="hidden lg:table-cell px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-300 uppercase tracking-wider cursor-pointer align-top"
-                            title="Allocated / connected Rotom workers"
+                            title="Workers online in Rotom / max workers in the device config"
                             @click="sortTable('workers')">
                             Workers
                             <span class="inline-block ml-1"
@@ -453,10 +453,10 @@
                                     </svg>
                                 </template>
                             </td>
-                            <!-- Workers column: allocated / connected -->
+                            <!-- Workers column: online / configured max -->
                             <td class="hidden lg:table-cell px-4 sm:px-6 py-4 whitespace-nowrap text-sm">
                                 <span class="px-2 py-1 text-xs rounded-full" :class="workersClass(device)"
-                                    :title="device.workers_connected == null ? 'No worker data from the Rotom API' : device.workers_allocated + ' allocated / ' + device.workers_connected + ' connected'"
+                                    :title="(device.workers_online == null ? 'No worker data from the Rotom API' : device.workers_online + ' online') + ' / ' + (device.workers_max == null ? 'max workers not set (save the Rotom config in Settings)' : device.workers_max + ' configured')"
                                     x-text="formatWorkers(device)"></span>
                             </td>
                             <!-- New Runtime column -->
@@ -953,16 +953,20 @@
             },
 
             // Format runtime value
+            // x/y: workers online in Rotom / RotomMaxWorkers from the device config
             formatWorkers(device) {
-                if (device.workers_connected == null) return 'N/A';
-                return device.workers_allocated + '/' + device.workers_connected;
+                const online = device.workers_online == null ? '?' : device.workers_online;
+                const max = device.workers_max == null ? '?' : device.workers_max;
+                if (online === '?' && max === '?') return 'N/A';
+                return online + '/' + max;
             },
 
             workersClass(device) {
-                const connected = device.workers_connected;
-                if (connected == null) return 'bg-gray-800 text-gray-400';
-                if (connected === 0) return 'bg-red-900/50 text-red-400';
-                if (device.workers_allocated < connected) return 'bg-yellow-900/50 text-yellow-400';
+                const online = device.workers_online;
+                const max = device.workers_max;
+                if (online == null) return 'bg-gray-800 text-gray-400';
+                if (online === 0) return 'bg-red-900/50 text-red-400';
+                if (max != null && online < max) return 'bg-yellow-900/50 text-yellow-400';
                 return 'bg-green-900/50 text-green-400';
             },
 
@@ -1050,10 +1054,10 @@
                             return multiplier * this.compareVersions(aValue, bValue);
 
                         case 'workers':
-                            aValue = a.workers_allocated || 0;
-                            bValue = b.workers_allocated || 0;
+                            aValue = a.workers_online || 0;
+                            bValue = b.workers_online || 0;
                             if (aValue === bValue) {
-                                return multiplier * ((a.workers_connected || 0) - (b.workers_connected || 0));
+                                return multiplier * ((a.workers_max || 0) - (b.workers_max || 0));
                             }
                             return multiplier * (aValue - bValue);
 

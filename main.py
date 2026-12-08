@@ -6138,6 +6138,21 @@ async def update_api_status():
                     # Only fetch on demand (triggered by state changes)
                     device_status_cache[device_id]["last_details_check"] = current_time
 
+                    # The Workers column needs RotomMaxWorkers, stored only once the Rotom
+                    # config has been opened in Settings: read it from the device once
+                    if "RotomMaxWorkers" not in (dev.get("furtif_config") or {}):
+                        live_cfg = await asyncio.get_event_loop().run_in_executor(
+                            None, read_device_furtif_config, device_id
+                        )
+                        if live_cfg and "RotomMaxWorkers" in live_cfg:
+                            cfg = load_config()
+                            for cfg_dev in cfg.get("devices", []):
+                                if cfg_dev["ip"] == device_id:
+                                    cfg_dev.setdefault("furtif_config", {}).update(live_cfg)
+                                    save_config(cfg)
+                                    log(f"Max workers read from device: {live_cfg['RotomMaxWorkers']}", device_id, "CONFIG")
+                                    break
+
             # Send device status update to all WebSocket clients
             status_data = await get_status_data()
             await ws_manager.broadcast(status_data)
@@ -6241,8 +6256,9 @@ async def get_status_data(apk_type: str = "google"):
             "mitm": details.get("mitm_version", "N/A"),
             "module": details.get("module_version", "N/A"),
             "mem_free": status.get("mem_free", 0),
-            "workers_allocated": status.get("workers_allocated"),
-            "workers_connected": status.get("workers_connected"),
+            # x/y in the UI: workers online in Rotom / RotomMaxWorkers of the device config
+            "workers_online": status.get("workers_connected"),
+            "workers_max": (dev.get("furtif_config") or {}).get("RotomMaxWorkers"),
             "last_update": status["last_update"],
             "control_enabled": dev.get("control_enabled", False),
             "in_update": in_update,
