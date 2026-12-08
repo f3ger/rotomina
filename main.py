@@ -72,6 +72,12 @@ def update_progress(progress: int):
     current_progress = progress
 
 devices_in_update = {}  # Format: {device_id: {"in_update": True, "update_type": "pogo/mitm/pif", "started_at": timestamp}}
+_pogo_installs_running = set()  # Normalized device ids with a PoGo installation currently running
+_apk_check_lock = asyncio.Lock()  # Serializes run_apk_check_and_notify() so the APK is only downloaded once
+_webhook_recent = {}  # {(title, message): timestamp} used to drop duplicate webhook notifications
+# Only meant to catch the same event fired twice by concurrent tasks; it must stay
+# short so a legit repeat (device offline -> online -> offline -> online) still goes out
+WEBHOOK_DEDUP_SECONDS = 30
 device_runtimes = {}
 device_setup_tasks = {}  # {setup_id: {device_id, step, step_label, progress, error, needs_auth, completed, results}}
 
@@ -226,10 +232,11 @@ class ADBConnectionPool:
             
             return False
     
-    def execute_command(self, device_id: str, command: list) -> subprocess.CompletedProcess:
+    def execute_command(self, device_id: str, command: list, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
         """
         Executes an ADB command after ensuring connection,
         updates the last command time for the device.
+        timeout defaults to TimeoutConfig.LONG.
         """
         device_id = format_device_id(device_id)
         if self.ensure_connected(device_id):
@@ -238,7 +245,10 @@ class ADBConnectionPool:
                 command.insert(1, "-s")
                 command.insert(2, device_id)
                 
-            result = subprocess.run(command, capture_output=True, text=True, timeout=TimeoutConfig.LONG)
+            result = subprocess.run(
+                command, capture_output=True, text=True,
+                timeout=timeout if timeout is not None else TimeoutConfig.LONG
+            )
             
             with self.connection_lock:
                 self.last_command_time[device_id] = time.time()
@@ -784,6 +794,16 @@ async def send_discord_webhook(message: str, title: str = None, color: int = DIS
     webhook_url = cfg.get("discord_webhook_url", "").strip()
     if not webhook_url:
         return False
+    # Drop an identical notification already sent within the dedup window
+    now = time.time()
+    for key, ts in list(_webhook_recent.items()):
+        if now - ts > WEBHOOK_DEDUP_SECONDS:
+            del _webhook_recent[key]
+    dedup_key = (title or "", message)
+    if dedup_key in _webhook_recent:
+        log(f"Discord webhook duplicate suppressed: {message}", None, "API")
+        return False
+    _webhook_recent[dedup_key] = now
     try:
         embed = {
             "title": title or "Rotomina Notification",
@@ -946,7 +966,12 @@ async def start_discord_bot():
                 for dev in devices:
                     ip = dev["ip"]
                     control_enabled = dev.get("control_enabled", False)
-                    await optimized_app_start(ip, control_enabled)
+                    name = dev.get("display_name") or ip.split(":")[0]
+                    if await optimized_app_start(ip, control_enabled):
+                        await notify_apps_restarted(name, ip, "/restart command on Discord")
+                        asyncio.create_task(watch_back_online(ip, name))
+                    else:
+                        await notify_apps_restart_failed(name, ip, "/restart command on Discord")
                 await interaction.followup.send(f"✅ Restart triggered on {len(devices)} device(s).")
             except Exception as e:
                 await interaction.followup.send(f"❌ Restart failed: {e}")
@@ -1090,6 +1115,90 @@ async def notify_update_downloaded(update_type: str, version: str):
     add_discord_event(f"{update_type} {version} downloaded")
     await update_discord_status_embed()
     await send_discord_webhook(f"{update_type} {version} downloaded and ready for installation", "Update Downloaded", DISCORD_COLOR_BLUE)
+
+_rotomina_started_at = time.time()
+
+async def notify_rotomina_started():
+    devices = load_config().get("devices", [])
+    add_discord_event("Rotomina started")
+    await send_discord_webhook(f"Rotomina started, monitoring {len(devices)} device(s)",
+                               "Rotomina Started", DISCORD_COLOR_GREEN)
+
+async def notify_rotomina_stopped():
+    uptime = format_runtime(time.time() - _rotomina_started_at)
+    await send_discord_webhook(f"Rotomina stopped after {uptime} of uptime, devices are no longer monitored",
+                               "Rotomina Stopped", DISCORD_COLOR_RED)
+
+_back_online_watchers = set()  # device ids with a watch_back_online() task running
+
+async def watch_back_online(device_id: str, device_name: str, timeout: int = 300):
+    """
+    After a manual restart, sends "Device Online" once the Rotom API reports the
+    device alive again. The device drops for a few seconds while restarting, which
+    the status loop's 60s grace period hides, so the monitor never sees an
+    offline -> online change and would never announce it.
+    """
+    device_id = format_device_id(device_id)
+    if device_id in _back_online_watchers:
+        return
+    _back_online_watchers.add(device_id)
+    started = time.time()
+    saw_drop = False
+    try:
+        while time.time() - started < timeout:
+            await asyncio.sleep(5)
+            status = device_status_cache.get(device_id) or {}
+            if status.get("offline_announced"):
+                # An offline was announced: the monitor sends the matching online itself
+                return
+            if not status.get("api_alive", status.get("is_alive", False)):
+                saw_drop = True
+                continue
+            # Alive: after a drop seen here, a drop seen between two of our checks,
+            # or (if the restart was too quick for the API to ever report it) 90s
+            if saw_drop or status.get("api_alive_changed", 0) > started or time.time() - started >= 90:
+                log("Back online after restart - notification sent", device_id, "MONITOR")
+                await notify_device_online(device_name, device_id)
+                return
+        log(f"Not back online {timeout}s after restart", device_id, "MONITOR")
+        await notify_event(f"{device_name} not back online after restart",
+                           f"Device {device_name} ({device_id}) is not back online {timeout // 60} min after the restart",
+                           "Not Back Online", DISCORD_COLOR_RED)
+    finally:
+        _back_online_watchers.discard(device_id)
+
+async def notify_event(event_msg: str, webhook_msg: str, title: str, color: int = DISCORD_COLOR_BLUE):
+    """Adds an event to the live status embed and sends it to the webhook."""
+    add_discord_event(event_msg)
+    await update_discord_status_embed()
+    await send_discord_webhook(webhook_msg, title, color)
+
+def _device_name(device_ip: str) -> str:
+    """Display name of a device, falling back to its IP."""
+    try:
+        return get_device_details(device_ip).get("display_name") or device_ip.split(":")[0]
+    except Exception:
+        return device_ip.split(":")[0]
+
+async def notify_apps_restarted(device_name: str, ip: str, reason: str):
+    await notify_event(f"{device_name} apps restarted — {reason}",
+                       f"Apps restarted on {device_name} ({ip}): {reason}",
+                       "Apps Restarted", DISCORD_COLOR_ORANGE)
+
+async def notify_apps_restart_failed(device_name: str, ip: str, reason: str):
+    await notify_event(f"{device_name} apps restart failed",
+                       f"Failed to restart apps on {device_name} ({ip}): {reason}",
+                       "Restart Failed", DISCORD_COLOR_RED)
+
+async def notify_device_reboot(device_name: str, ip: str, reason: str):
+    await notify_event(f"{device_name} rebooting — {reason}",
+                       f"Device {device_name} ({ip}) is rebooting: {reason}",
+                       "Device Reboot", DISCORD_COLOR_ORANGE)
+
+async def notify_update_failed(device_name: str, ip: str, update_type: str, reason: str):
+    await notify_event(f"{update_type} update failed on {device_name}",
+                       f"{update_type} update failed on {device_name} ({ip}): {reason}",
+                       "Update Failed", DISCORD_COLOR_RED)
 
 
 # Token Validation Functions
@@ -2731,8 +2840,12 @@ async def run_apk_check_and_notify():
     event loop, then schedules the notification/UI-refresh follow-ups (which
     themselves need the event loop) if a new version was downloaded.
     """
-    loop = asyncio.get_event_loop()
-    downloaded_version = await loop.run_in_executor(None, ensure_latest_apk_downloaded)
+    # Several tasks (startup check, PoGo update loop, scheduled check) call this
+    # concurrently; without the lock they all see the APK missing, all download
+    # it and all send an "Update Downloaded" notification.
+    async with _apk_check_lock:
+        loop = asyncio.get_event_loop()
+        downloaded_version = await loop.run_in_executor(None, ensure_latest_apk_downloaded)
     if downloaded_version:
         asyncio.create_task(notify_update_downloaded("Pokemon GO", downloaded_version))
         asyncio.create_task(update_ui_with_new_version())
@@ -2892,6 +3005,23 @@ async def install_apk_for_device(device_id: str, apk_path: Path, apk_type: str =
         log(f"APK installation error: {str(e)}", device_id, "ERROR")
         return False
 
+# Timeout for a full PoGo APK install (single or split); the APK is ~150 MB
+APK_INSTALL_TIMEOUT = 300
+
+# Install output that means the device ran out of space. Android/adb report it
+# in different ways depending on version and install mode (streamed, session).
+_STORAGE_ERROR_PATTERNS = (
+    "insufficient_storage",
+    "not enough space",
+    "no space left",
+    "failed to allocate",
+    "enospc",
+)
+
+def _is_storage_error(output: str) -> bool:
+    lowered = output.lower()
+    return any(pattern in lowered for pattern in _STORAGE_ERROR_PATTERNS)
+
 # Optimized APK Installation
 async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[bool, str]:
     """
@@ -2917,14 +3047,16 @@ async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[b
             log(f"Installing single APK: {apk_files[0].name}", device_id, "UPDATE")
             result = adb_pool.execute_command(
                 device_id,
-                ["adb", "install", "-r", str(apk_files[0])]
+                ["adb", "install", "-r", str(apk_files[0])],
+                timeout=APK_INSTALL_TIMEOUT
             )
             
             if result.returncode != 0:
-                error_msg = result.stderr
+                # adb writes "Failure [...]" to stdout or stderr depending on version
+                error_msg = f"{result.stderr}\n{result.stdout}".strip()
                 
                 # Detect specific error types
-                if "INSTALL_FAILED_INSUFFICIENT_STORAGE" in error_msg:
+                if _is_storage_error(error_msg):
                     log("Insufficient storage for APK installation", device_id, "ERROR")
                     return False, "INSUFFICIENT_STORAGE"
                 elif "INSTALL_FAILED_ALREADY_EXISTS" in error_msg:
@@ -2943,13 +3075,14 @@ async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[b
         cmd = ["adb", "-s", device_id, "install-multiple", "-r"]
         cmd.extend([str(f) for f in apk_files])
         
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=APK_INSTALL_TIMEOUT)
         
         if result.returncode != 0:
-            error_msg = result.stderr
+            # adb writes "Failure [...]" to stdout or stderr depending on version
+            error_msg = f"{result.stderr}\n{result.stdout}".strip()
             
             # Also detect specific error types for multiple APKs
-            if "INSTALL_FAILED_INSUFFICIENT_STORAGE" in error_msg:
+            if _is_storage_error(error_msg):
                 log("Insufficient storage for APK installation", device_id, "ERROR")
                 return False, "INSUFFICIENT_STORAGE"
             else:
@@ -2960,8 +3093,8 @@ async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[b
         return True, "SUCCESS"
             
     except subprocess.TimeoutExpired:
-        log(f"APK installation timed out after 300 seconds", device_id, "ERROR")
-        return False, "TIMEOUT: install-multiple timed out after 300 seconds"
+        log(f"APK installation timed out after {APK_INSTALL_TIMEOUT} seconds", device_id, "ERROR")
+        return False, f"TIMEOUT: installation timed out after {APK_INSTALL_TIMEOUT} seconds"
     except Exception as e:
         log(f"APK installation error: {str(e)}", device_id, "ERROR")
         return False, f"EXCEPTION: {str(e)}"
@@ -3112,6 +3245,23 @@ async def reboot_and_wait(device_id: str) -> bool:
 
 async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_type: str = "google") -> bool:
     """
+    Runs a PoGo installation on a device, refusing to start a second one while
+    an installation is already running on the same device (e.g. the automatic
+    update loop overlapping with a manual or Discord-triggered update).
+    """
+    install_key = format_device_id(device_ip)
+    if install_key in _pogo_installs_running:
+        log("PoGo installation already running on this device, skipping duplicate request", device_ip, "UPDATE")
+        return False
+    _pogo_installs_running.add(install_key)
+    try:
+        return await _optimized_perform_installation_impl(device_ip, apk_path, apk_type)
+    finally:
+        _pogo_installs_running.discard(install_key)
+
+
+async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, apk_type: str = "google") -> bool:
+    """
     Optimized version of the full installation process with
     staged approach for handling storage issues.
     
@@ -3151,8 +3301,7 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
                     continue
             if not device_online:
                 log("Device did not come online within 3 minutes, aborting installation", device_ip, "ERROR")
-                add_discord_event(f"Install aborted — {device_name} offline")
-                await update_discord_status_embed()
+                await notify_update_failed(device_name, device_ip, "Pokemon GO", "device offline, installation aborted")
                 clear_device_update_status(device_ip)
                 return False
 
@@ -3202,26 +3351,28 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
             # Execute recovery action if needed
             if recovery_action:
                 if strategy_name == "cache_clear":
-                    add_discord_event(f"{device_name} — clearing cache, retrying install")
-                    await update_discord_status_embed()
+                    await notify_event(f"{device_name} — clearing cache, retrying install",
+                                       f"PoGo install failed on {device_name}, clearing cache and retrying",
+                                       "Install Recovery", DISCORD_COLOR_ORANGE)
                     update_progress(30)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(40)
                 elif strategy_name == "uninstall_reinstall":
-                    add_discord_event(f"{device_name} — uninstalling & reinstalling PoGo")
-                    await update_discord_status_embed()
+                    await notify_event(f"{device_name} — uninstalling & reinstalling PoGo",
+                                       f"PoGo install failed on {device_name}, uninstalling and reinstalling",
+                                       "Install Recovery", DISCORD_COLOR_ORANGE)
                     update_progress(40)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(45)
                 elif strategy_name == "storage_reclaim":
-                    add_discord_event(f"{device_name} — reclaiming storage")
-                    await update_discord_status_embed()
+                    await notify_event(f"{device_name} — reclaiming storage",
+                                       f"PoGo install failed on {device_name}, reclaiming storage",
+                                       "Install Recovery", DISCORD_COLOR_ORANGE)
                     update_progress(40)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(50)
                 elif strategy_name == "reboot_reinstall":
-                    add_discord_event(f"{device_name} — rebooting for install")
-                    await update_discord_status_embed()
+                    await notify_device_reboot(device_name, device_ip, "PoGo install recovery")
                     update_progress(40)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(50)
@@ -3232,9 +3383,9 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
             
             # Try installation using the appropriate method
             if apk_type == "samsung":
-                # Samsung: use new install_apk_for_device function
-                installation_success = await install_apk_for_device(device_ip, apk_path, "samsung")
-                error_msg = "SUCCESS" if installation_success else "INSTALLATION_ERROR"
+                # Samsung: single .apk, same install path (and error classification,
+                # so the recovery strategies apply) as a single Google APK
+                installation_success, error_msg = await optimized_apk_installation(device_ip, [apk_path])
             else:
                 # Google: use existing optimized_apk_installation
                 installation_success, error_msg = await optimized_apk_installation(device_ip, apk_files)
@@ -3269,8 +3420,7 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
         
         # Handle final failure
         if not installation_success:
-            add_discord_event(f"Install failed on {device_name}")
-            await update_discord_status_embed()
+            await notify_update_failed(device_name, device_ip, "Pokemon GO", f"all install strategies failed ({error_msg})")
             clear_device_update_status(device_ip)
             return False
         
@@ -3293,8 +3443,9 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
                 await notify_update_installed(device_name, device_ip, "Pokemon GO", version)
             else:
                 log("Failed to start app after update", device_ip, "ERROR")
-                add_discord_event(f"PoGo {version} installed on {device_name} but app failed to start")
-                await update_discord_status_embed()
+                await notify_event(f"PoGo {version} installed on {device_name} but app failed to start",
+                                   f"Pokemon GO {version} installed on {device_name} but the app failed to start",
+                                   "App Start Failed", DISCORD_COLOR_RED)
                 
             update_progress(90)
 
@@ -3325,8 +3476,7 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
         try:
             device_details = get_device_details(device_ip)
             device_name = device_details.get("display_name", device_ip.split(":")[0])
-            add_discord_event(f"Update failed on {device_name}")
-            await update_discord_status_embed()
+            await notify_update_failed(device_name, device_ip, "Pokemon GO", str(e))
         except:
             pass
         return False
@@ -4251,10 +4401,13 @@ class MapWorldUpdater:
                 return True
             else:
                 log(f"Installation failed on {device_ip}: {result.stderr}", device_ip, "ERROR")
+                await notify_update_failed(device_name, device_ip, "MapWorld",
+                                           (result.stderr or result.stdout or "adb install failed").strip()[:300])
                 return False
                 
         except Exception as e:
             log(f"Installation error on {device_ip}: {e}", device_ip, "ERROR")
+            await notify_update_failed(_device_name(device_ip), device_ip, "MapWorld", str(e))
             return False
 
     def get_version_info(self) -> Dict:
@@ -5220,6 +5373,15 @@ async def optimized_module_update_task():
         await asyncio.sleep(3 * 3600)
 
 async def install_module_with_progress(device_ip: str, module_path=None, module_type="fork"):
+    """Installs a PIF module and sends a Discord notification if it fails."""
+    success = await _install_module_with_progress_impl(device_ip, module_path, module_type)
+    if not success:
+        await notify_update_failed(_device_name(device_ip), format_device_id(device_ip),
+                                   f"PlayIntegrity{module_type.capitalize()}",
+                                   "module installation failed, see logs")
+    return success
+
+async def _install_module_with_progress_impl(device_ip: str, module_path=None, module_type="fork"):
     """Installs PlayIntegrityFork module with progress updates for the UI"""
     global update_in_progress, current_progress
     
@@ -5345,6 +5507,7 @@ async def install_module_with_progress(device_ip: str, module_path=None, module_
         
         update_progress(70)
         log(f"Rebooting to apply {module_type.upper()} module", device_id, "UPDATE")
+        await notify_device_reboot(device_name, device_id, f"applying {module_type.upper()} module {version}")
         
         adb_pool.execute_command(device_id, ["adb", "reboot"])
 
@@ -5522,19 +5685,23 @@ async def optimized_device_monitoring():
                         
                         # Update notification timestamp
                         status["last_offline_notification"] = current_time
+                        status["offline_announced"] = True
                         device_status_cache[device_id] = status
                     else:
                         log("Offline notification in cooldown", device_id, "MONITOR")
                 
                 # Device just came back online
                 elif not was_alive and is_alive:
-                    # Check if we need to send notification (respect cooldown)
-                    if current_time - last_online_notification > notification_cooldown:
+                    # Always answer an announced "offline" with an "online", otherwise
+                    # Discord keeps showing the device as offline; the cooldown only
+                    # applies when no offline was announced (e.g. it was in cooldown)
+                    if status.get("offline_announced") or current_time - last_online_notification > notification_cooldown:
                         log("Online - notification sent", device_id, "MONITOR")
                         await notify_device_online(display_name, device_id)
                         
                         # Update notification timestamp
                         status["last_online_notification"] = current_time
+                        status["offline_announced"] = False
                         device_status_cache[device_id] = status
                     else:
                         log("Online notification in cooldown", device_id, "MONITOR")
@@ -5600,19 +5767,30 @@ async def optimized_device_monitoring():
                     
                     if success:
                         log("Apps restarted successfully", device_id, "MONITOR")
+                        # Low memory restarts are already announced by notify_memory_restart
+                        if not is_alive:
+                            await notify_apps_restarted(display_name, device_id, restart_reason)
                         # Important: Update the status in the cache
                         device_status_cache[device_id]["is_alive"] = True
                         
                         # This is a system restart, not a status change from the API
                         # If it was offline before, we should send "back online" notification
                         if not was_alive:
-                            log("Online notification sent after restart", device_id, "MONITOR")
-                            await notify_device_online(display_name, device_id)
-                            status["last_online_notification"] = current_time
-                            device_status_cache[device_id] = status
+                            if status.get("offline_announced") or current_time - status.get("last_online_notification", 0) > notification_cooldown:
+                                log("Online notification sent after restart", device_id, "MONITOR")
+                                await notify_device_online(display_name, device_id)
+                                status["last_online_notification"] = current_time
+                                status["offline_announced"] = False
+                                device_status_cache[device_id] = status
+                            else:
+                                log("Online notification in cooldown", device_id, "MONITOR")
+                        # The device is alive now: record it so the next API poll
+                        # reporting it alive is not seen as a new offline->online change
+                        is_alive = True
                     else:
                         log("App restart failed", device_id, "ERROR")
-                
+                        await notify_apps_restart_failed(display_name, device_id, restart_reason)
+
                 # Always update last status to track changes
                 device_last_status[device_id] = {
                     "is_alive": is_alive
@@ -5683,6 +5861,198 @@ async def perform_installations(device_ips: List[str], apk_path: Path, apk_type:
         update_in_progress = False
         current_progress = 0
 
+_workers_format_logged = set()
+_workers_field_used = {}  # device-level API field the worker count was read from (for logs)
+
+# Key names (lowercase, without "_") meaning "workers connected/online" and
+# "workers in use", for the device-level worker fields of RotomNG
+_WORKERS_ONLINE_KEYS = ("workersconnected", "connectedworkers", "workersonline", "onlineworkers",
+                        "workersactive", "activeworkers", "workercount", "workerscount", "workers")
+_WORKERS_IN_USE_KEYS = ("workersinuse", "inuseworkers", "workersallocated", "allocatedworkers",
+                        "workersbusy", "busyworkers")
+
+def _as_count(value):
+    """Number of workers from an int, a numeric string or a list of workers."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    if isinstance(value, list):
+        return len(value)
+    return None
+
+def _device_level_workers(device_data: dict):
+    """
+    Reads the worker counts stored on the device entry itself:
+    (in_use, online), or None when the device has no such field.
+    Handles a plain count, a list of workers, or a dict such as
+    {"connected": 250, "in_use": 7}.
+    """
+    fields = {k.lower().replace("_", ""): v for k, v in device_data.items()}
+    online = in_use = None
+
+    for key in _WORKERS_ONLINE_KEYS:
+        if key in fields:
+            _workers_field_used["online"] = key
+            value = fields[key]
+            if isinstance(value, dict):
+                sub = {k.lower().replace("_", ""): v for k, v in value.items()}
+                for sub_key in ("connected", "online", "active", "count", "total"):
+                    if sub_key in sub and _as_count(sub[sub_key]) is not None:
+                        online = _as_count(sub[sub_key])
+                        break
+                for sub_key in ("inuse", "allocated", "busy"):
+                    if sub_key in sub and _as_count(sub[sub_key]) is not None:
+                        in_use = _as_count(sub[sub_key])
+                        break
+            else:
+                online = _as_count(value)
+            if online is not None:
+                break
+
+    for key in _WORKERS_IN_USE_KEYS:
+        if key in fields and _as_count(fields[key]) is not None:
+            in_use = _as_count(fields[key])
+            break
+
+    if online is None:
+        return None
+    return (in_use if in_use is not None else online), online
+
+def _count_device_workers(api_data: dict, device_data: dict):
+    """
+    Counts the Rotom workers of a device: (allocated, connected), or (None, None)
+    when the API gives no worker list or the device was not found.
+    Works with both Rotom (camelCase) and RotomNG (snake_case) payloads.
+    """
+    if not device_data:
+        return None, None
+    # RotomNG: the worker count is a field of the device itself
+    device_level = _device_level_workers(device_data)
+    if device_level is not None:
+        return device_level
+    workers = api_data.get("workers")
+    if not isinstance(workers, list):
+        if device_data and not _workers_format_logged:
+            # Logged once, to find where this Rotom version puts its workers
+            _workers_format_logged.add(True)
+            log(f"No worker data found in Rotom API - top-level keys: {list(api_data.keys())}, "
+                f"device fields: { {k: v for k, v in device_data.items() if not isinstance(v, (dict, list))} }", None, "API")
+        return None, None
+    device_key = device_data.get("deviceId") or device_data.get("device_id")
+    device_origin = (device_data.get("origin") or "").strip().lower()
+    connected = allocated = 0
+    for worker in workers:
+        worker_device = worker.get("deviceId") or worker.get("device_id")
+        if device_key:
+            if worker_device != device_key:
+                continue
+        elif not device_origin or not (worker.get("origin") or "").strip().lower().startswith(device_origin):
+            continue
+        connected += 1
+        if worker.get("isAllocated", worker.get("is_allocated", False)):
+            allocated += 1
+    return allocated, connected
+
+def get_pogo_started_at(device_id: str, package: str = "com.nianticlabs.pokemongo"):
+    """
+    Returns when the PoGo process was started on the device (unix timestamp),
+    or None if it is not running or cannot be read. Computed from the process
+    start time in /proc/<pid>/stat (clock ticks since boot, 100/s on Android)
+    and /proc/uptime, so it survives Rotomina restarts.
+    """
+    try:
+        script = (
+            f"pid=$(pidof {package} | cut -d' ' -f1); "
+            "[ -n \"$pid\" ] && echo $(cut -d' ' -f22 /proc/$pid/stat) $(cut -d' ' -f1 /proc/uptime)"
+        )
+        result = adb_pool.execute_command(device_id, ["adb", "shell", script], timeout=5)
+        parts = result.stdout.split()
+        if result.returncode != 0 or len(parts) != 2:
+            return None
+        start_ticks, uptime = int(parts[0]), float(parts[1])
+        elapsed = uptime - start_ticks / 100.0
+        if elapsed < 0:
+            return None
+        return time.time() - elapsed
+    except Exception:
+        return None
+
+def _find_api_device(api_data: dict, device_id: str, display_name: str):
+    """
+    Finds the entry of a device in the Rotom API response, by the device name
+    (second part of the origin, like the Magisk module checker) or by its IP.
+    Returns None when not found.
+    """
+    display_name = (display_name or "").lower()
+    # Network device (IP:port) or USB device (serial number)
+    is_network_device = ":" in device_id and all(c.isdigit() or c == '.' or c == ':' for c in device_id)
+    device_ip_for_matching = device_id.split(":")[0] if is_network_device else None
+
+    for api_device in api_data.get("devices", []):
+        origin = (api_device.get("origin") or "").lower()
+        # Split origin by ' • ' to isolate named parts (e.g. "prefix • devicename").
+        # Use exact equality on parts to avoid substring false positives.
+        # E.g. display_name "x96-1" must not match origin part "x96-10" / "x96-11".
+        origin_parts = [part.strip() for part in origin.split(" • ")]
+        # Match device name against the second part (index 1), like Magisk:
+        # (.origin | split(" • ")[1]) == $name
+        # This avoids false positives when the prefix equals the device name.
+        if display_name and len(origin_parts) > 1 and display_name == origin_parts[1]:
+            return api_device
+        # IP can appear in any part of origin
+        if device_ip_for_matching and device_ip_for_matching in origin_parts:
+            return api_device
+    return None
+
+WORKERS_LIVE_INTERVAL = 2  # seconds between two worker counts for the Workers column
+
+async def workers_live_task():
+    """
+    Keeps the Workers column in real time: polls the Rotom API every
+    WORKERS_LIVE_INTERVAL seconds, only reads the worker counts (no ADB) and
+    pushes a small "workers" message to the pages when a count changed.
+    The full status loop is slower because it also checks ADB for every device.
+    """
+    async with httpx.AsyncClient() as client:
+        while True:
+            try:
+                config = load_config()
+                if all(key in config for key in ["rotomApiUrl", "rotomApiUser", "rotomApiPass"]) \
+                        and ws_manager.active_connections:
+                    response = await client.get(
+                        config["rotomApiUrl"],
+                        auth=(config["rotomApiUser"], config["rotomApiPass"]),
+                        timeout=5
+                    )
+                    if response.status_code == 200:
+                        api_data = response.json()
+                        changes = {}
+                        for dev in config.get("devices", []):
+                            device_id = dev["ip"]
+                            device_data = _find_api_device(api_data, device_id, dev.get("display_name", ""))
+                            _, online = _count_device_workers(api_data, device_data or {})
+                            cache = device_status_cache.get(device_id)
+                            if cache is None:
+                                continue
+                            cache["workers_live_at"] = time.time()
+                            if cache.get("workers_connected") == online:
+                                continue
+                            log(f"Workers online: {cache.get('workers_connected')} -> {online} "
+                                f"(API field: {_workers_field_used.get('online', 'workers list')})", device_id, "MONITOR")
+                            cache["workers_connected"] = online
+                            changes[device_id] = {
+                                "workers_online": online,
+                                "workers_max": (dev.get("furtif_config") or {}).get("RotomMaxWorkers"),
+                            }
+                        if changes:
+                            await ws_manager.broadcast({"type": "workers", "devices": changes})
+            except Exception as e:
+                log(f"Workers live update error: {e}", None, "API")
+            await asyncio.sleep(WORKERS_LIVE_INTERVAL)
+
 # API Status Update - Optimized to reduce ADB calls
 async def update_api_status():
     """Periodically updates device status information from API with reduced ADB calls"""
@@ -5724,38 +6094,9 @@ async def update_api_status():
             for dev in config.get("devices", []):
                 device_id = dev["ip"]  # This can be either IP:port or serial number
                 
-                # Determine if this is a USB device (no digits/periods/colons) or network device
-                is_network_device = ":" in device_id and all(c.isdigit() or c == '.' or c == ':' for c in device_id)
-                
-                # Find matching device data, with more robust matching
-                device_data = None
+                # Find matching device data in the API response
                 details = get_device_details(device_id)
-                display_name = details.get("display_name", "").lower()
-                
-                # For network devices, extract IP for matching
-                device_ip_for_matching = None
-                if is_network_device:
-                    device_ip_for_matching = device_id.split(":")[0]
-                
-                for api_device in api_data.get("devices", []):
-                    origin = api_device.get("origin", "").lower()
-                    # Split origin by ' • ' to isolate named parts (e.g. "prefix • devicename").
-                    # Use exact equality on parts to avoid substring false positives.
-                    # E.g. display_name "x96-1" must not match origin part "x96-10" / "x96-11".
-                    origin_parts = [part.strip() for part in origin.split(" • ")]
-                    # Match device name against the second part (index 1), like Magisk:
-                    # (.origin | split(" • ")[1]) == $name
-                    # This avoids false positives when the prefix equals the device name.
-                    device_name_match = False
-                    if display_name and len(origin_parts) > 1:
-                        device_name_match = (display_name == origin_parts[1])
-                    # IP can appear in any part of origin
-                    ip_match = False
-                    if device_ip_for_matching:
-                        ip_match = (device_ip_for_matching in origin_parts)
-                    if device_name_match or ip_match:
-                        device_data = api_device
-                        break
+                device_data = _find_api_device(api_data, device_id, details.get("display_name", ""))
                 
                 if not device_data:
                     device_data = {}
@@ -5792,6 +6133,8 @@ async def update_api_status():
                 if new_mem_free == 0:
                     log("Memory=0 - device likely rebooting, skipping memory checks", device_id, "MONITOR")
                 
+                workers_allocated, workers_connected = _count_device_workers(api_data, device_data)
+
                 # Handle isAlive status with improved grace period logic
                 current_is_alive = current_cache.get("is_alive", False)
                 # Try RotomNG format first, then fallback to RotomNG legacy format
@@ -5882,15 +6225,57 @@ async def update_api_status():
                         device_runtimes[device_id]["last_runtime"] = previous_runtime
                         device_runtimes[device_id]["start_time"] = None
                 
+                # Runtime = how long PoGo has been running on the device, read via ADB
+                # (the counter above only knows since when Rotomina sees it alive and
+                # restarts at 0 whenever Rotomina restarts). Re-read every minute to
+                # also catch PoGo restarts that the API never reported as offline.
+                runtime_info = device_runtimes[device_id]
+                if is_alive and adb_status and (
+                        current_time - runtime_info.get("measured_at", 0) > 60 or not prev_is_alive):
+                    pogo_package = (dev.get("furtif_config") or {}).get("PackageName") or "com.nianticlabs.pokemongo"
+                    started_at = await asyncio.get_event_loop().run_in_executor(
+                        None, get_pogo_started_at, device_id, pogo_package
+                    )
+                    runtime_info["measured_at"] = current_time
+                    if started_at:
+                        previous_start = runtime_info.get("start_time")
+                        # PoGo restarted since the last measure: keep how long the previous run lasted
+                        if (runtime_info.get("measured") and previous_start
+                                and started_at - previous_start > 60):
+                            runtime_info["last_runtime"] = started_at - previous_start
+                            log(f"PoGo restarted, previous runtime: {format_runtime(runtime_info['last_runtime'])}", device_id, "MONITOR")
+                        runtime_info["start_time"] = started_at
+                        runtime_info["measured"] = True
+                        current_runtime = current_time - started_at
+                elif is_alive and runtime_info.get("measured") and runtime_info.get("start_time"):
+                    current_runtime = current_time - runtime_info["start_time"]
+
                 # Update device status cache with all values
                 device_status_cache[device_id] = {
                     "is_alive": is_alive,
                     "mem_free": mem_free,
+                    "workers_allocated": workers_allocated,
+                    # The live task keeps a fresher count: keep it while it is running, so
+                    # this slower loop does not send an older value back to the page
+                    "workers_connected": current_cache.get("workers_connected") if current_time - current_cache.get("workers_live_at", 0) < 10 else workers_connected,
+                    "workers_live_at": current_cache.get("workers_live_at", 0),
                     "last_update": current_time,
                     "adb_status": adb_status,
                     "adb_error": adb_error,
                     "first_detected_offline": first_detected_offline,
                     "last_notification_time": current_cache.get("last_notification_time", 0),
+                    # Keep the monitor's cooldown/restart timestamps, otherwise they are
+                    # lost on every poll and the same notification is sent again
+                    "last_online_notification": current_cache.get("last_online_notification", 0),
+                    "last_offline_notification": current_cache.get("last_offline_notification", 0),
+                    "last_memory_notification": current_cache.get("last_memory_notification", 0),
+                    "last_restart_time": current_cache.get("last_restart_time", 0),
+                    "last_status_change": current_cache.get("last_status_change", 0),
+                    "offline_announced": current_cache.get("offline_announced", False),
+                    # Raw API state, without the grace period: used to see the short drop
+                    # of a manual restart, which the grace period hides
+                    "api_alive": new_is_alive,
+                    "api_alive_changed": current_time if new_is_alive != current_cache.get("api_alive", new_is_alive) else current_cache.get("api_alive_changed", 0),
                     "last_details_check": current_cache.get("last_details_check", 0),
                     "runtime": current_runtime if current_runtime and current_runtime > 0 else None,
                     "last_runtime": device_runtimes[device_id]["last_runtime"] if device_runtimes[device_id]["last_runtime"] and device_runtimes[device_id]["last_runtime"] > 60 else current_cache.get("last_runtime")
@@ -5913,6 +6298,21 @@ async def update_api_status():
                     # Only fetch on demand (triggered by state changes)
                     device_status_cache[device_id]["last_details_check"] = current_time
 
+                    # The Workers column needs RotomMaxWorkers, stored only once the Rotom
+                    # config has been opened in Settings: read it from the device once
+                    if "RotomMaxWorkers" not in (dev.get("furtif_config") or {}):
+                        live_cfg = await asyncio.get_event_loop().run_in_executor(
+                            None, read_device_furtif_config, device_id
+                        )
+                        if live_cfg and "RotomMaxWorkers" in live_cfg:
+                            cfg = load_config()
+                            for cfg_dev in cfg.get("devices", []):
+                                if cfg_dev["ip"] == device_id:
+                                    cfg_dev.setdefault("furtif_config", {}).update(live_cfg)
+                                    save_config(cfg)
+                                    log(f"Max workers read from device: {live_cfg['RotomMaxWorkers']}", device_id, "CONFIG")
+                                    break
+
             # Send device status update to all WebSocket clients
             status_data = await get_status_data()
             await ws_manager.broadcast(status_data)
@@ -5922,8 +6322,8 @@ async def update_api_status():
             import traceback
             traceback.print_exc()
         
-        # Use the configured check interval or default to 15 seconds
-        check_interval = config.get("api_check_interval", 15)
+        # Use the configured check interval or default to 5 seconds
+        check_interval = config.get("api_check_interval", 5)
         await asyncio.sleep(check_interval)
 
 def format_memory(mem_kb: int) -> str:
@@ -6016,6 +6416,9 @@ async def get_status_data(apk_type: str = "google"):
             "mitm": details.get("mitm_version", "N/A"),
             "module": details.get("module_version", "N/A"),
             "mem_free": status.get("mem_free", 0),
+            # x/y in the UI: workers online in Rotom / RotomMaxWorkers of the device config
+            "workers_online": status.get("workers_connected"),
+            "workers_max": (dev.get("furtif_config") or {}).get("RotomMaxWorkers"),
             "last_update": status["last_update"],
             "control_enabled": dev.get("control_enabled", False),
             "in_update": in_update,
@@ -6118,6 +6521,7 @@ async def lifespan(app: FastAPI):
     
     # Start background tasks
     asyncio.create_task(update_api_status())
+    asyncio.create_task(workers_live_task())
     asyncio.create_task(scheduled_update_task())
     asyncio.create_task(mapworld_update_task())
     
@@ -6126,7 +6530,14 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(optimized_pogo_update_task())
     asyncio.create_task(optimized_device_monitoring())
     asyncio.create_task(start_discord_bot())
+    asyncio.create_task(notify_rotomina_started())
     yield
+    # Shutdown (Ctrl+C, docker stop, systemctl stop...): a hard kill (SIGKILL,
+    # crash, power loss) never reaches this point
+    try:
+        await asyncio.wait_for(notify_rotomina_stopped(), timeout=10)
+    except Exception as e:
+        log(f"Shutdown notification failed: {e}", None, "ERROR")
 
 app = FastAPI(lifespan=lifespan)
 app.add_middleware(SessionMiddleware, secret_key="CHANGE_ME_TO_A_SECURE_KEY")
@@ -6829,13 +7240,17 @@ async def mitm_device_update(request: Request, device_ip: str = Form(...), versi
 
         if result.returncode == 0:
             log(f"MITM version {version} installed successfully on device {device_id}", device_id, "UPDATE")
+            await notify_update_installed(_device_name(device_id), device_id, "MITM", version)
             return {"success": True, "message": f"MITM updated to v{version}"}
         else:
             log(f"Failed to install MITM version {version}: {result.stderr}", device_id, "ERROR")
+            await notify_update_failed(_device_name(device_id), device_id, f"MITM {version}",
+                                       (result.stderr or result.stdout or "adb install failed").strip()[:300])
             return {"success": False, "error": result.stderr}
 
     except Exception as e:
         log(f"Error updating MITM on device {device_id}: {str(e)}", device_id, "ERROR")
+        await notify_update_failed(_device_name(device_id), device_id, "MITM", str(e))
         return {"success": False, "error": str(e)}
 
 
@@ -7472,7 +7887,13 @@ async def restart_apps(request: Request, device_ip: str = Form(...)):
         
         log("Restarting apps", device_id, "MONITOR")
         success = await optimized_app_start(device_id, control_enabled)
-        
+
+        if success:
+            await notify_apps_restarted(display_name, device_id, "manual restart from web UI")
+            asyncio.create_task(watch_back_online(device_id, display_name))
+        else:
+            await notify_apps_restart_failed(display_name, device_id, "manual restart from web UI")
+
         if success:
             return RedirectResponse(url="/status?success=Apps restarted successfully", status_code=302)
         else:
@@ -7482,20 +7903,22 @@ async def restart_apps(request: Request, device_ip: str = Form(...)):
         return RedirectResponse(url="/status?error=Failed to restart apps", status_code=302)
 
 @app.post("/devices/reboot", response_class=HTMLResponse)
-def reboot_device(request: Request, device_ip: str = Form(...)):
+async def reboot_device(request: Request, device_ip: str = Form(...)):
     if redirect := require_login(request):
         return redirect
-    
+
+    device_id = format_device_id(device_ip)
     try:
-        device_id = format_device_ip = format_device_id(device_ip)
-        
         device_details = get_device_details(device_id)
         display_name = device_details.get("display_name", device_id.split(":")[0] if ":" in device_id else device_id)
-        
+
         log("Rebooting device", device_id, "MONITOR")
-        
-        adb_pool.execute_command(device_id, ["adb", "reboot"])
-        
+
+        await asyncio.get_event_loop().run_in_executor(
+            None, adb_pool.execute_command, device_id, ["adb", "reboot"]
+        )
+        await notify_device_reboot(display_name, device_id, "manual reboot from web UI")
+
         return RedirectResponse(url="/status?success=Reboot command sent", status_code=302)
     except Exception as e:
         log(f"Error rebooting device: {str(e)}", device_id, "ERROR")
