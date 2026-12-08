@@ -75,7 +75,9 @@ devices_in_update = {}  # Format: {device_id: {"in_update": True, "update_type":
 _pogo_installs_running = set()  # Normalized device ids with a PoGo installation currently running
 _apk_check_lock = asyncio.Lock()  # Serializes run_apk_check_and_notify() so the APK is only downloaded once
 _webhook_recent = {}  # {(title, message): timestamp} used to drop duplicate webhook notifications
-WEBHOOK_DEDUP_SECONDS = 300
+# Only meant to catch the same event fired twice by concurrent tasks; it must stay
+# short so a legit repeat (device offline -> online -> offline -> online) still goes out
+WEBHOOK_DEDUP_SECONDS = 30
 device_runtimes = {}
 device_setup_tasks = {}  # {setup_id: {device_id, step, step_label, progress, error, needs_auth, completed, results}}
 
@@ -5631,19 +5633,23 @@ async def optimized_device_monitoring():
                         
                         # Update notification timestamp
                         status["last_offline_notification"] = current_time
+                        status["offline_announced"] = True
                         device_status_cache[device_id] = status
                     else:
                         log("Offline notification in cooldown", device_id, "MONITOR")
                 
                 # Device just came back online
                 elif not was_alive and is_alive:
-                    # Check if we need to send notification (respect cooldown)
-                    if current_time - last_online_notification > notification_cooldown:
+                    # Always answer an announced "offline" with an "online", otherwise
+                    # Discord keeps showing the device as offline; the cooldown only
+                    # applies when no offline was announced (e.g. it was in cooldown)
+                    if status.get("offline_announced") or current_time - last_online_notification > notification_cooldown:
                         log("Online - notification sent", device_id, "MONITOR")
                         await notify_device_online(display_name, device_id)
                         
                         # Update notification timestamp
                         status["last_online_notification"] = current_time
+                        status["offline_announced"] = False
                         device_status_cache[device_id] = status
                     else:
                         log("Online notification in cooldown", device_id, "MONITOR")
@@ -5718,10 +5724,11 @@ async def optimized_device_monitoring():
                         # This is a system restart, not a status change from the API
                         # If it was offline before, we should send "back online" notification
                         if not was_alive:
-                            if current_time - status.get("last_online_notification", 0) > notification_cooldown:
+                            if status.get("offline_announced") or current_time - status.get("last_online_notification", 0) > notification_cooldown:
                                 log("Online notification sent after restart", device_id, "MONITOR")
                                 await notify_device_online(display_name, device_id)
                                 status["last_online_notification"] = current_time
+                                status["offline_announced"] = False
                                 device_status_cache[device_id] = status
                             else:
                                 log("Online notification in cooldown", device_id, "MONITOR")
@@ -6017,6 +6024,7 @@ async def update_api_status():
                     "last_memory_notification": current_cache.get("last_memory_notification", 0),
                     "last_restart_time": current_cache.get("last_restart_time", 0),
                     "last_status_change": current_cache.get("last_status_change", 0),
+                    "offline_announced": current_cache.get("offline_announced", False),
                     "last_details_check": current_cache.get("last_details_check", 0),
                     "runtime": current_runtime if current_runtime and current_runtime > 0 else None,
                     "last_runtime": device_runtimes[device_id]["last_runtime"] if device_runtimes[device_id]["last_runtime"] and device_runtimes[device_id]["last_runtime"] > 60 else current_cache.get("last_runtime")
