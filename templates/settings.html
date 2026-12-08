@@ -777,11 +777,13 @@
                 <div class="flex gap-4">
                     <label class="flex items-center gap-2 cursor-pointer">
                         <input type="radio" x-model="apkType" value="google" class="text-blue-600 focus:ring-blue-500" :disabled="uploading">
-                        <span class="text-sm text-gray-300">Google (G) - .apkm</span>
+                        <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white text-xs font-bold leading-none" :class="true ? 'bg-blue-600' : 'bg-purple-600'" :title="true ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'" x-text="true ? 'G' : 'S'"></span>
+                        <span class="text-sm text-gray-300">Google - .apkm</span>
                     </label>
                     <label class="flex items-center gap-2 cursor-pointer">
                         <input type="radio" x-model="apkType" value="samsung" class="text-blue-600 focus:ring-blue-500" :disabled="uploading">
-                        <span class="text-sm text-gray-300">Samsung (S) - .apk</span>
+                        <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white text-xs font-bold leading-none" :class="false ? 'bg-blue-600' : 'bg-purple-600'" :title="false ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'" x-text="false ? 'G' : 'S'"></span>
+                        <span class="text-sm text-gray-300">Samsung - .apk</span>
                     </label>
                 </div>
             </div>
@@ -869,8 +871,8 @@
                     <template x-for="v in localVersions" :key="v.version + '-' + (v.apk_type || 'google')">
                         <div class="flex items-center justify-between text-sm bg-gray-800/40 border border-gray-700 rounded px-3 py-2">
                             <span class="text-gray-300 flex items-center gap-2">
+                                <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white text-xs font-bold leading-none" :class="v.type_label !== 'S' ? 'bg-blue-600' : 'bg-purple-600'" :title="v.type_label !== 'S' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'" x-text="v.type_label !== 'S' ? 'G' : 'S'"></span>
                                 <span x-text="v.version"></span>
-                                <span class="text-xs px-1.5 py-0.5 rounded" :class="v.type_label === 'S' ? 'bg-purple-600 text-white' : 'bg-blue-600 text-white'" x-text="v.type_label || 'G'"></span>
                             </span>
                             <span class="text-gray-500 text-xs" x-text="v.size_mb + ' MB'"></span>
                         </div>
