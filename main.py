@@ -964,7 +964,11 @@ async def start_discord_bot():
                 for dev in devices:
                     ip = dev["ip"]
                     control_enabled = dev.get("control_enabled", False)
-                    await optimized_app_start(ip, control_enabled)
+                    name = dev.get("display_name") or ip.split(":")[0]
+                    if await optimized_app_start(ip, control_enabled):
+                        await notify_apps_restarted(name, ip, "/restart command on Discord")
+                    else:
+                        await notify_apps_restart_failed(name, ip, "/restart command on Discord")
                 await interaction.followup.send(f"✅ Restart triggered on {len(devices)} device(s).")
             except Exception as e:
                 await interaction.followup.send(f"❌ Restart failed: {e}")
@@ -1108,6 +1112,39 @@ async def notify_update_downloaded(update_type: str, version: str):
     add_discord_event(f"{update_type} {version} downloaded")
     await update_discord_status_embed()
     await send_discord_webhook(f"{update_type} {version} downloaded and ready for installation", "Update Downloaded", DISCORD_COLOR_BLUE)
+
+async def notify_event(event_msg: str, webhook_msg: str, title: str, color: int = DISCORD_COLOR_BLUE):
+    """Adds an event to the live status embed and sends it to the webhook."""
+    add_discord_event(event_msg)
+    await update_discord_status_embed()
+    await send_discord_webhook(webhook_msg, title, color)
+
+def _device_name(device_ip: str) -> str:
+    """Display name of a device, falling back to its IP."""
+    try:
+        return get_device_details(device_ip).get("display_name") or device_ip.split(":")[0]
+    except Exception:
+        return device_ip.split(":")[0]
+
+async def notify_apps_restarted(device_name: str, ip: str, reason: str):
+    await notify_event(f"{device_name} apps restarted — {reason}",
+                       f"Apps restarted on {device_name} ({ip}): {reason}",
+                       "Apps Restarted", DISCORD_COLOR_ORANGE)
+
+async def notify_apps_restart_failed(device_name: str, ip: str, reason: str):
+    await notify_event(f"{device_name} apps restart failed",
+                       f"Failed to restart apps on {device_name} ({ip}): {reason}",
+                       "Restart Failed", DISCORD_COLOR_RED)
+
+async def notify_device_reboot(device_name: str, ip: str, reason: str):
+    await notify_event(f"{device_name} rebooting — {reason}",
+                       f"Device {device_name} ({ip}) is rebooting: {reason}",
+                       "Device Reboot", DISCORD_COLOR_ORANGE)
+
+async def notify_update_failed(device_name: str, ip: str, update_type: str, reason: str):
+    await notify_event(f"{update_type} update failed on {device_name}",
+                       f"{update_type} update failed on {device_name} ({ip}): {reason}",
+                       "Update Failed", DISCORD_COLOR_RED)
 
 
 # Token Validation Functions
@@ -3210,8 +3247,7 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
                     continue
             if not device_online:
                 log("Device did not come online within 3 minutes, aborting installation", device_ip, "ERROR")
-                add_discord_event(f"Install aborted — {device_name} offline")
-                await update_discord_status_embed()
+                await notify_update_failed(device_name, device_ip, "Pokemon GO", "device offline, installation aborted")
                 clear_device_update_status(device_ip)
                 return False
 
@@ -3261,26 +3297,28 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
             # Execute recovery action if needed
             if recovery_action:
                 if strategy_name == "cache_clear":
-                    add_discord_event(f"{device_name} — clearing cache, retrying install")
-                    await update_discord_status_embed()
+                    await notify_event(f"{device_name} — clearing cache, retrying install",
+                                       f"PoGo install failed on {device_name}, clearing cache and retrying",
+                                       "Install Recovery", DISCORD_COLOR_ORANGE)
                     update_progress(30)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(40)
                 elif strategy_name == "uninstall_reinstall":
-                    add_discord_event(f"{device_name} — uninstalling & reinstalling PoGo")
-                    await update_discord_status_embed()
+                    await notify_event(f"{device_name} — uninstalling & reinstalling PoGo",
+                                       f"PoGo install failed on {device_name}, uninstalling and reinstalling",
+                                       "Install Recovery", DISCORD_COLOR_ORANGE)
                     update_progress(40)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(45)
                 elif strategy_name == "storage_reclaim":
-                    add_discord_event(f"{device_name} — reclaiming storage")
-                    await update_discord_status_embed()
+                    await notify_event(f"{device_name} — reclaiming storage",
+                                       f"PoGo install failed on {device_name}, reclaiming storage",
+                                       "Install Recovery", DISCORD_COLOR_ORANGE)
                     update_progress(40)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(50)
                 elif strategy_name == "reboot_reinstall":
-                    add_discord_event(f"{device_name} — rebooting for install")
-                    await update_discord_status_embed()
+                    await notify_device_reboot(device_name, device_ip, "PoGo install recovery")
                     update_progress(40)
                     recovery_success = await recovery_action(device_ip)
                     update_progress(50)
@@ -3328,8 +3366,7 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
         
         # Handle final failure
         if not installation_success:
-            add_discord_event(f"Install failed on {device_name}")
-            await update_discord_status_embed()
+            await notify_update_failed(device_name, device_ip, "Pokemon GO", f"all install strategies failed ({error_msg})")
             clear_device_update_status(device_ip)
             return False
         
@@ -3352,8 +3389,9 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
                 await notify_update_installed(device_name, device_ip, "Pokemon GO", version)
             else:
                 log("Failed to start app after update", device_ip, "ERROR")
-                add_discord_event(f"PoGo {version} installed on {device_name} but app failed to start")
-                await update_discord_status_embed()
+                await notify_event(f"PoGo {version} installed on {device_name} but app failed to start",
+                                   f"Pokemon GO {version} installed on {device_name} but the app failed to start",
+                                   "App Start Failed", DISCORD_COLOR_RED)
                 
             update_progress(90)
 
@@ -3384,8 +3422,7 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
         try:
             device_details = get_device_details(device_ip)
             device_name = device_details.get("display_name", device_ip.split(":")[0])
-            add_discord_event(f"Update failed on {device_name}")
-            await update_discord_status_embed()
+            await notify_update_failed(device_name, device_ip, "Pokemon GO", str(e))
         except:
             pass
         return False
@@ -4310,10 +4347,13 @@ class MapWorldUpdater:
                 return True
             else:
                 log(f"Installation failed on {device_ip}: {result.stderr}", device_ip, "ERROR")
+                await notify_update_failed(device_name, device_ip, "MapWorld",
+                                           (result.stderr or result.stdout or "adb install failed").strip()[:300])
                 return False
                 
         except Exception as e:
             log(f"Installation error on {device_ip}: {e}", device_ip, "ERROR")
+            await notify_update_failed(_device_name(device_ip), device_ip, "MapWorld", str(e))
             return False
 
     def get_version_info(self) -> Dict:
@@ -5279,6 +5319,15 @@ async def optimized_module_update_task():
         await asyncio.sleep(3 * 3600)
 
 async def install_module_with_progress(device_ip: str, module_path=None, module_type="fork"):
+    """Installs a PIF module and sends a Discord notification if it fails."""
+    success = await _install_module_with_progress_impl(device_ip, module_path, module_type)
+    if not success:
+        await notify_update_failed(_device_name(device_ip), format_device_id(device_ip),
+                                   f"PlayIntegrity{module_type.capitalize()}",
+                                   "module installation failed, see logs")
+    return success
+
+async def _install_module_with_progress_impl(device_ip: str, module_path=None, module_type="fork"):
     """Installs PlayIntegrityFork module with progress updates for the UI"""
     global update_in_progress, current_progress
     
@@ -5404,6 +5453,7 @@ async def install_module_with_progress(device_ip: str, module_path=None, module_
         
         update_progress(70)
         log(f"Rebooting to apply {module_type.upper()} module", device_id, "UPDATE")
+        await notify_device_reboot(device_name, device_id, f"applying {module_type.upper()} module {version}")
         
         adb_pool.execute_command(device_id, ["adb", "reboot"])
 
@@ -5659,6 +5709,9 @@ async def optimized_device_monitoring():
                     
                     if success:
                         log("Apps restarted successfully", device_id, "MONITOR")
+                        # Low memory restarts are already announced by notify_memory_restart
+                        if not is_alive:
+                            await notify_apps_restarted(display_name, device_id, restart_reason)
                         # Important: Update the status in the cache
                         device_status_cache[device_id]["is_alive"] = True
                         
@@ -5677,6 +5730,7 @@ async def optimized_device_monitoring():
                         is_alive = True
                     else:
                         log("App restart failed", device_id, "ERROR")
+                        await notify_apps_restart_failed(display_name, device_id, restart_reason)
 
                 # Always update last status to track changes
                 device_last_status[device_id] = {
@@ -6901,13 +6955,17 @@ async def mitm_device_update(request: Request, device_ip: str = Form(...), versi
 
         if result.returncode == 0:
             log(f"MITM version {version} installed successfully on device {device_id}", device_id, "UPDATE")
+            await notify_update_installed(_device_name(device_id), device_id, "MITM", version)
             return {"success": True, "message": f"MITM updated to v{version}"}
         else:
             log(f"Failed to install MITM version {version}: {result.stderr}", device_id, "ERROR")
+            await notify_update_failed(_device_name(device_id), device_id, f"MITM {version}",
+                                       (result.stderr or result.stdout or "adb install failed").strip()[:300])
             return {"success": False, "error": result.stderr}
 
     except Exception as e:
         log(f"Error updating MITM on device {device_id}: {str(e)}", device_id, "ERROR")
+        await notify_update_failed(_device_name(device_id), device_id, "MITM", str(e))
         return {"success": False, "error": str(e)}
 
 
@@ -7544,7 +7602,12 @@ async def restart_apps(request: Request, device_ip: str = Form(...)):
         
         log("Restarting apps", device_id, "MONITOR")
         success = await optimized_app_start(device_id, control_enabled)
-        
+
+        if success:
+            await notify_apps_restarted(display_name, device_id, "manual restart from web UI")
+        else:
+            await notify_apps_restart_failed(display_name, device_id, "manual restart from web UI")
+
         if success:
             return RedirectResponse(url="/status?success=Apps restarted successfully", status_code=302)
         else:
@@ -7554,20 +7617,22 @@ async def restart_apps(request: Request, device_ip: str = Form(...)):
         return RedirectResponse(url="/status?error=Failed to restart apps", status_code=302)
 
 @app.post("/devices/reboot", response_class=HTMLResponse)
-def reboot_device(request: Request, device_ip: str = Form(...)):
+async def reboot_device(request: Request, device_ip: str = Form(...)):
     if redirect := require_login(request):
         return redirect
-    
+
+    device_id = format_device_id(device_ip)
     try:
-        device_id = format_device_ip = format_device_id(device_ip)
-        
         device_details = get_device_details(device_id)
         display_name = device_details.get("display_name", device_id.split(":")[0] if ":" in device_id else device_id)
-        
+
         log("Rebooting device", device_id, "MONITOR")
-        
-        adb_pool.execute_command(device_id, ["adb", "reboot"])
-        
+
+        await asyncio.get_event_loop().run_in_executor(
+            None, adb_pool.execute_command, device_id, ["adb", "reboot"]
+        )
+        await notify_device_reboot(display_name, device_id, "manual reboot from web UI")
+
         return RedirectResponse(url="/status?success=Reboot command sent", status_code=302)
     except Exception as e:
         log(f"Error rebooting device: {str(e)}", device_id, "ERROR")
