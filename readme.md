@@ -219,6 +219,7 @@ The bot posts embedded alerts to the configured notification channel for:
 | Low memory — app restarted | 🟠 Orange |
 | Apps restarted (offline device, web UI, `/restart`) | 🟠 Orange |
 | Apps restart failed | 🔴 Red |
+| Not back online 5 min after a manual restart | 🔴 Red |
 | Device reboot (web UI, install recovery, PIF module) | 🟠 Orange |
 | New version downloaded | 🔵 Blue |
 | Update installed successfully (PoGo, MITM, MapWorld, PIF) | 🟢 Green |

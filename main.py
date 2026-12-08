@@ -1161,6 +1161,9 @@ async def watch_back_online(device_id: str, device_name: str, timeout: int = 300
                 await notify_device_online(device_name, device_id)
                 return
         log(f"Not back online {timeout}s after restart", device_id, "MONITOR")
+        await notify_event(f"{device_name} not back online after restart",
+                           f"Device {device_name} ({device_id}) is not back online {timeout // 60} min after the restart",
+                           "Not Back Online", DISCORD_COLOR_RED)
     finally:
         _back_online_watchers.discard(device_id)
 
