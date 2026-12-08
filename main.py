@@ -5861,6 +5861,8 @@ async def perform_installations(device_ips: List[str], apk_path: Path, apk_type:
         update_in_progress = False
         current_progress = 0
 
+_workers_format_logged = set()
+
 def _count_device_workers(api_data: dict, device_data: dict):
     """
     Counts the Rotom workers of a device: (allocated, connected), or (None, None)
@@ -5869,6 +5871,11 @@ def _count_device_workers(api_data: dict, device_data: dict):
     """
     workers = api_data.get("workers")
     if not isinstance(workers, list) or not device_data:
+        if device_data and not _workers_format_logged:
+            # Logged once, to find where this Rotom version puts its workers
+            _workers_format_logged.add(True)
+            log(f"No worker list found in Rotom API - top-level keys: {list(api_data.keys())}, "
+                f"device keys: {list(device_data.keys())}", None, "API")
         return None, None
     device_key = device_data.get("deviceId") or device_data.get("device_id")
     device_origin = (device_data.get("origin") or "").strip().lower()
