@@ -72,6 +72,10 @@ def update_progress(progress: int):
     current_progress = progress
 
 devices_in_update = {}  # Format: {device_id: {"in_update": True, "update_type": "pogo/mitm/pif", "started_at": timestamp}}
+_pogo_installs_running = set()  # Normalized device ids with a PoGo installation currently running
+_apk_check_lock = asyncio.Lock()  # Serializes run_apk_check_and_notify() so the APK is only downloaded once
+_webhook_recent = {}  # {(title, message): timestamp} used to drop duplicate webhook notifications
+WEBHOOK_DEDUP_SECONDS = 300
 device_runtimes = {}
 device_setup_tasks = {}  # {setup_id: {device_id, step, step_label, progress, error, needs_auth, completed, results}}
 
@@ -226,10 +230,11 @@ class ADBConnectionPool:
             
             return False
     
-    def execute_command(self, device_id: str, command: list) -> subprocess.CompletedProcess:
+    def execute_command(self, device_id: str, command: list, timeout: Optional[float] = None) -> subprocess.CompletedProcess:
         """
         Executes an ADB command after ensuring connection,
         updates the last command time for the device.
+        timeout defaults to TimeoutConfig.LONG.
         """
         device_id = format_device_id(device_id)
         if self.ensure_connected(device_id):
@@ -238,7 +243,10 @@ class ADBConnectionPool:
                 command.insert(1, "-s")
                 command.insert(2, device_id)
                 
-            result = subprocess.run(command, capture_output=True, text=True, timeout=TimeoutConfig.LONG)
+            result = subprocess.run(
+                command, capture_output=True, text=True,
+                timeout=timeout if timeout is not None else TimeoutConfig.LONG
+            )
             
             with self.connection_lock:
                 self.last_command_time[device_id] = time.time()
@@ -784,6 +792,16 @@ async def send_discord_webhook(message: str, title: str = None, color: int = DIS
     webhook_url = cfg.get("discord_webhook_url", "").strip()
     if not webhook_url:
         return False
+    # Drop an identical notification already sent within the dedup window
+    now = time.time()
+    for key, ts in list(_webhook_recent.items()):
+        if now - ts > WEBHOOK_DEDUP_SECONDS:
+            del _webhook_recent[key]
+    dedup_key = (title or "", message)
+    if dedup_key in _webhook_recent:
+        log(f"Discord webhook duplicate suppressed: {message}", None, "API")
+        return False
+    _webhook_recent[dedup_key] = now
     try:
         embed = {
             "title": title or "Rotomina Notification",
@@ -2731,8 +2749,12 @@ async def run_apk_check_and_notify():
     event loop, then schedules the notification/UI-refresh follow-ups (which
     themselves need the event loop) if a new version was downloaded.
     """
-    loop = asyncio.get_event_loop()
-    downloaded_version = await loop.run_in_executor(None, ensure_latest_apk_downloaded)
+    # Several tasks (startup check, PoGo update loop, scheduled check) call this
+    # concurrently; without the lock they all see the APK missing, all download
+    # it and all send an "Update Downloaded" notification.
+    async with _apk_check_lock:
+        loop = asyncio.get_event_loop()
+        downloaded_version = await loop.run_in_executor(None, ensure_latest_apk_downloaded)
     if downloaded_version:
         asyncio.create_task(notify_update_downloaded("Pokemon GO", downloaded_version))
         asyncio.create_task(update_ui_with_new_version())
@@ -2892,6 +2914,23 @@ async def install_apk_for_device(device_id: str, apk_path: Path, apk_type: str =
         log(f"APK installation error: {str(e)}", device_id, "ERROR")
         return False
 
+# Timeout for a full PoGo APK install (single or split); the APK is ~150 MB
+APK_INSTALL_TIMEOUT = 300
+
+# Install output that means the device ran out of space. Android/adb report it
+# in different ways depending on version and install mode (streamed, session).
+_STORAGE_ERROR_PATTERNS = (
+    "insufficient_storage",
+    "not enough space",
+    "no space left",
+    "failed to allocate",
+    "enospc",
+)
+
+def _is_storage_error(output: str) -> bool:
+    lowered = output.lower()
+    return any(pattern in lowered for pattern in _STORAGE_ERROR_PATTERNS)
+
 # Optimized APK Installation
 async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[bool, str]:
     """
@@ -2917,14 +2956,16 @@ async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[b
             log(f"Installing single APK: {apk_files[0].name}", device_id, "UPDATE")
             result = adb_pool.execute_command(
                 device_id,
-                ["adb", "install", "-r", str(apk_files[0])]
+                ["adb", "install", "-r", str(apk_files[0])],
+                timeout=APK_INSTALL_TIMEOUT
             )
             
             if result.returncode != 0:
-                error_msg = result.stderr
+                # adb writes "Failure [...]" to stdout or stderr depending on version
+                error_msg = f"{result.stderr}\n{result.stdout}".strip()
                 
                 # Detect specific error types
-                if "INSTALL_FAILED_INSUFFICIENT_STORAGE" in error_msg:
+                if _is_storage_error(error_msg):
                     log("Insufficient storage for APK installation", device_id, "ERROR")
                     return False, "INSUFFICIENT_STORAGE"
                 elif "INSTALL_FAILED_ALREADY_EXISTS" in error_msg:
@@ -2943,13 +2984,14 @@ async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[b
         cmd = ["adb", "-s", device_id, "install-multiple", "-r"]
         cmd.extend([str(f) for f in apk_files])
         
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=APK_INSTALL_TIMEOUT)
         
         if result.returncode != 0:
-            error_msg = result.stderr
+            # adb writes "Failure [...]" to stdout or stderr depending on version
+            error_msg = f"{result.stderr}\n{result.stdout}".strip()
             
             # Also detect specific error types for multiple APKs
-            if "INSTALL_FAILED_INSUFFICIENT_STORAGE" in error_msg:
+            if _is_storage_error(error_msg):
                 log("Insufficient storage for APK installation", device_id, "ERROR")
                 return False, "INSUFFICIENT_STORAGE"
             else:
@@ -2960,8 +3002,8 @@ async def optimized_apk_installation(device_id: str, apk_files: list) -> tuple[b
         return True, "SUCCESS"
             
     except subprocess.TimeoutExpired:
-        log(f"APK installation timed out after 300 seconds", device_id, "ERROR")
-        return False, "TIMEOUT: install-multiple timed out after 300 seconds"
+        log(f"APK installation timed out after {APK_INSTALL_TIMEOUT} seconds", device_id, "ERROR")
+        return False, f"TIMEOUT: installation timed out after {APK_INSTALL_TIMEOUT} seconds"
     except Exception as e:
         log(f"APK installation error: {str(e)}", device_id, "ERROR")
         return False, f"EXCEPTION: {str(e)}"
@@ -3112,6 +3154,23 @@ async def reboot_and_wait(device_id: str) -> bool:
 
 async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_type: str = "google") -> bool:
     """
+    Runs a PoGo installation on a device, refusing to start a second one while
+    an installation is already running on the same device (e.g. the automatic
+    update loop overlapping with a manual or Discord-triggered update).
+    """
+    install_key = format_device_id(device_ip)
+    if install_key in _pogo_installs_running:
+        log("PoGo installation already running on this device, skipping duplicate request", device_ip, "UPDATE")
+        return False
+    _pogo_installs_running.add(install_key)
+    try:
+        return await _optimized_perform_installation_impl(device_ip, apk_path, apk_type)
+    finally:
+        _pogo_installs_running.discard(install_key)
+
+
+async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, apk_type: str = "google") -> bool:
+    """
     Optimized version of the full installation process with
     staged approach for handling storage issues.
     
@@ -3232,9 +3291,9 @@ async def optimized_perform_installation(device_ip: str, apk_path: Path, apk_typ
             
             # Try installation using the appropriate method
             if apk_type == "samsung":
-                # Samsung: use new install_apk_for_device function
-                installation_success = await install_apk_for_device(device_ip, apk_path, "samsung")
-                error_msg = "SUCCESS" if installation_success else "INSTALLATION_ERROR"
+                # Samsung: single .apk, same install path (and error classification,
+                # so the recovery strategies apply) as a single Google APK
+                installation_success, error_msg = await optimized_apk_installation(device_ip, [apk_path])
             else:
                 # Google: use existing optimized_apk_installation
                 installation_success, error_msg = await optimized_apk_installation(device_ip, apk_files)
