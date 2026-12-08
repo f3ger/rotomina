@@ -5862,6 +5862,7 @@ async def perform_installations(device_ips: List[str], apk_path: Path, apk_type:
         current_progress = 0
 
 _workers_format_logged = set()
+_workers_field_used = {}  # device-level API field the worker count was read from (for logs)
 
 # Key names (lowercase, without "_") meaning "workers connected/online" and
 # "workers in use", for the device-level worker fields of RotomNG
@@ -5894,6 +5895,7 @@ def _device_level_workers(device_data: dict):
 
     for key in _WORKERS_ONLINE_KEYS:
         if key in fields:
+            _workers_field_used["online"] = key
             value = fields[key]
             if isinstance(value, dict):
                 sub = {k.lower().replace("_", ""): v for k, v in value.items()}
@@ -5954,6 +5956,79 @@ def _count_device_workers(api_data: dict, device_data: dict):
             allocated += 1
     return allocated, connected
 
+def _find_api_device(api_data: dict, device_id: str, display_name: str):
+    """
+    Finds the entry of a device in the Rotom API response, by the device name
+    (second part of the origin, like the Magisk module checker) or by its IP.
+    Returns None when not found.
+    """
+    display_name = (display_name or "").lower()
+    # Network device (IP:port) or USB device (serial number)
+    is_network_device = ":" in device_id and all(c.isdigit() or c == '.' or c == ':' for c in device_id)
+    device_ip_for_matching = device_id.split(":")[0] if is_network_device else None
+
+    for api_device in api_data.get("devices", []):
+        origin = (api_device.get("origin") or "").lower()
+        # Split origin by ' • ' to isolate named parts (e.g. "prefix • devicename").
+        # Use exact equality on parts to avoid substring false positives.
+        # E.g. display_name "x96-1" must not match origin part "x96-10" / "x96-11".
+        origin_parts = [part.strip() for part in origin.split(" • ")]
+        # Match device name against the second part (index 1), like Magisk:
+        # (.origin | split(" • ")[1]) == $name
+        # This avoids false positives when the prefix equals the device name.
+        if display_name and len(origin_parts) > 1 and display_name == origin_parts[1]:
+            return api_device
+        # IP can appear in any part of origin
+        if device_ip_for_matching and device_ip_for_matching in origin_parts:
+            return api_device
+    return None
+
+WORKERS_LIVE_INTERVAL = 2  # seconds between two worker counts for the Workers column
+
+async def workers_live_task():
+    """
+    Keeps the Workers column in real time: polls the Rotom API every
+    WORKERS_LIVE_INTERVAL seconds, only reads the worker counts (no ADB) and
+    pushes a small "workers" message to the pages when a count changed.
+    The full status loop is slower because it also checks ADB for every device.
+    """
+    async with httpx.AsyncClient() as client:
+        while True:
+            try:
+                config = load_config()
+                if all(key in config for key in ["rotomApiUrl", "rotomApiUser", "rotomApiPass"]) \
+                        and ws_manager.active_connections:
+                    response = await client.get(
+                        config["rotomApiUrl"],
+                        auth=(config["rotomApiUser"], config["rotomApiPass"]),
+                        timeout=5
+                    )
+                    if response.status_code == 200:
+                        api_data = response.json()
+                        changes = {}
+                        for dev in config.get("devices", []):
+                            device_id = dev["ip"]
+                            device_data = _find_api_device(api_data, device_id, dev.get("display_name", ""))
+                            _, online = _count_device_workers(api_data, device_data or {})
+                            cache = device_status_cache.get(device_id)
+                            if cache is None:
+                                continue
+                            cache["workers_live_at"] = time.time()
+                            if cache.get("workers_connected") == online:
+                                continue
+                            log(f"Workers online: {cache.get('workers_connected')} -> {online} "
+                                f"(API field: {_workers_field_used.get('online', 'workers list')})", device_id, "MONITOR")
+                            cache["workers_connected"] = online
+                            changes[device_id] = {
+                                "workers_online": online,
+                                "workers_max": (dev.get("furtif_config") or {}).get("RotomMaxWorkers"),
+                            }
+                        if changes:
+                            await ws_manager.broadcast({"type": "workers", "devices": changes})
+            except Exception as e:
+                log(f"Workers live update error: {e}", None, "API")
+            await asyncio.sleep(WORKERS_LIVE_INTERVAL)
+
 # API Status Update - Optimized to reduce ADB calls
 async def update_api_status():
     """Periodically updates device status information from API with reduced ADB calls"""
@@ -5995,38 +6070,9 @@ async def update_api_status():
             for dev in config.get("devices", []):
                 device_id = dev["ip"]  # This can be either IP:port or serial number
                 
-                # Determine if this is a USB device (no digits/periods/colons) or network device
-                is_network_device = ":" in device_id and all(c.isdigit() or c == '.' or c == ':' for c in device_id)
-                
-                # Find matching device data, with more robust matching
-                device_data = None
+                # Find matching device data in the API response
                 details = get_device_details(device_id)
-                display_name = details.get("display_name", "").lower()
-                
-                # For network devices, extract IP for matching
-                device_ip_for_matching = None
-                if is_network_device:
-                    device_ip_for_matching = device_id.split(":")[0]
-                
-                for api_device in api_data.get("devices", []):
-                    origin = api_device.get("origin", "").lower()
-                    # Split origin by ' • ' to isolate named parts (e.g. "prefix • devicename").
-                    # Use exact equality on parts to avoid substring false positives.
-                    # E.g. display_name "x96-1" must not match origin part "x96-10" / "x96-11".
-                    origin_parts = [part.strip() for part in origin.split(" • ")]
-                    # Match device name against the second part (index 1), like Magisk:
-                    # (.origin | split(" • ")[1]) == $name
-                    # This avoids false positives when the prefix equals the device name.
-                    device_name_match = False
-                    if display_name and len(origin_parts) > 1:
-                        device_name_match = (display_name == origin_parts[1])
-                    # IP can appear in any part of origin
-                    ip_match = False
-                    if device_ip_for_matching:
-                        ip_match = (device_ip_for_matching in origin_parts)
-                    if device_name_match or ip_match:
-                        device_data = api_device
-                        break
+                device_data = _find_api_device(api_data, device_id, details.get("display_name", ""))
                 
                 if not device_data:
                     device_data = {}
@@ -6160,7 +6206,10 @@ async def update_api_status():
                     "is_alive": is_alive,
                     "mem_free": mem_free,
                     "workers_allocated": workers_allocated,
-                    "workers_connected": workers_connected,
+                    # The live task keeps a fresher count: keep it while it is running, so
+                    # this slower loop does not send an older value back to the page
+                    "workers_connected": current_cache.get("workers_connected") if current_time - current_cache.get("workers_live_at", 0) < 10 else workers_connected,
+                    "workers_live_at": current_cache.get("workers_live_at", 0),
                     "last_update": current_time,
                     "adb_status": adb_status,
                     "adb_error": adb_error,
@@ -6423,6 +6472,7 @@ async def lifespan(app: FastAPI):
     
     # Start background tasks
     asyncio.create_task(update_api_status())
+    asyncio.create_task(workers_live_task())
     asyncio.create_task(scheduled_update_task())
     asyncio.create_task(mapworld_update_task())
     

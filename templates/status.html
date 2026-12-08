@@ -776,7 +776,12 @@
                     try {
                         console.log('WebSocket message received');
                         const data = JSON.parse(event.data);
-                        this.updateData(data);
+                        if (data.type === 'workers') {
+                            // Real-time worker counts (every 2s), only for devices whose count changed
+                            this.updateWorkers(data.devices || {});
+                        } else {
+                            this.updateData(data);
+                        }
                     } catch (e) {
                         console.error('Error parsing WebSocket message:', e);
                     }
@@ -875,6 +880,17 @@
                         console.error('Error fetching data:', error);
                         this.isRefreshing = false;
                     });
+            },
+
+            // Patch the Workers column in place, without rebuilding the table
+            updateWorkers(changes) {
+                for (const device of this.devices) {
+                    const change = changes[device.ip];
+                    if (!change) continue;
+                    device.workers_online = change.workers_online;
+                    if (change.workers_max != null) device.workers_max = change.workers_max;
+                }
+                if (this.sortConfig.key === 'workers') this.sortTable('workers', false);
             },
 
             // Update data state
