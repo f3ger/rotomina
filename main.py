@@ -5665,13 +5665,19 @@ async def optimized_device_monitoring():
                         # This is a system restart, not a status change from the API
                         # If it was offline before, we should send "back online" notification
                         if not was_alive:
-                            log("Online notification sent after restart", device_id, "MONITOR")
-                            await notify_device_online(display_name, device_id)
-                            status["last_online_notification"] = current_time
-                            device_status_cache[device_id] = status
+                            if current_time - status.get("last_online_notification", 0) > notification_cooldown:
+                                log("Online notification sent after restart", device_id, "MONITOR")
+                                await notify_device_online(display_name, device_id)
+                                status["last_online_notification"] = current_time
+                                device_status_cache[device_id] = status
+                            else:
+                                log("Online notification in cooldown", device_id, "MONITOR")
+                        # The device is alive now: record it so the next API poll
+                        # reporting it alive is not seen as a new offline->online change
+                        is_alive = True
                     else:
                         log("App restart failed", device_id, "ERROR")
-                
+
                 # Always update last status to track changes
                 device_last_status[device_id] = {
                     "is_alive": is_alive
@@ -5950,6 +5956,13 @@ async def update_api_status():
                     "adb_error": adb_error,
                     "first_detected_offline": first_detected_offline,
                     "last_notification_time": current_cache.get("last_notification_time", 0),
+                    # Keep the monitor's cooldown/restart timestamps, otherwise they are
+                    # lost on every poll and the same notification is sent again
+                    "last_online_notification": current_cache.get("last_online_notification", 0),
+                    "last_offline_notification": current_cache.get("last_offline_notification", 0),
+                    "last_memory_notification": current_cache.get("last_memory_notification", 0),
+                    "last_restart_time": current_cache.get("last_restart_time", 0),
+                    "last_status_change": current_cache.get("last_status_change", 0),
                     "last_details_check": current_cache.get("last_details_check", 0),
                     "runtime": current_runtime if current_runtime and current_runtime > 0 else None,
                     "last_runtime": device_runtimes[device_id]["last_runtime"] if device_runtimes[device_id]["last_runtime"] and device_runtimes[device_id]["last_runtime"] > 60 else current_cache.get("last_runtime")
