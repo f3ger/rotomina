@@ -6224,8 +6224,8 @@ async def update_api_status():
             import traceback
             traceback.print_exc()
         
-        # Use the configured check interval or default to 15 seconds
-        check_interval = config.get("api_check_interval", 15)
+        # Use the configured check interval or default to 5 seconds
+        check_interval = config.get("api_check_interval", 5)
         await asyncio.sleep(check_interval)
 
 def format_memory(mem_kb: int) -> str:

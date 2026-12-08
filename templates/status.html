@@ -141,7 +141,7 @@
                         <button @click="open = !open"
                             class="w-full justify-center px-3 py-2 bg-blue-900/40 hover:bg-blue-900/60 text-blue-100 rounded-md text-xs border border-blue-700 inline-flex items-center"
                             type="button">
-                            PoGo
+                            <span class="mr-1.5"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" d="M3 12h6m6 0h6"/><circle cx="12" cy="12" r="3"/></svg></span>PoGo
                             <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"
                                 xmlns="http://www.w3.org/2000/svg">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -174,7 +174,7 @@
                         <button @click="open = !open"
                             class="w-full justify-center px-3 py-2 bg-purple-900/40 hover:bg-purple-900/60 text-purple-100 rounded-md text-xs border border-purple-700 inline-flex items-center"
                             type="button">
-                            Module
+                            <span class="mr-1.5"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M12 2.714A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg></span>Module
                             <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"
                                 xmlns="http://www.w3.org/2000/svg">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -214,7 +214,7 @@
                         <button @click="open = !open"
                             class="w-full justify-center px-3 py-2 bg-green-900/40 hover:bg-green-900/60 text-green-100 rounded-md text-xs border border-green-700 inline-flex items-center"
                             type="button">
-                            MITM
+                            <span class="mr-1.5"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg></span>MITM
                             <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"
                                 xmlns="http://www.w3.org/2000/svg">
                                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -240,9 +240,9 @@
                     </div>
 
                     <button type="button" @click="restartDevice(device.ip)"
-                        class="w-full px-3 py-2 bg-yellow-900/40 hover:bg-yellow-900/60 text-yellow-100 border border-yellow-700 rounded-md text-xs">Restart</button>
+                        class="w-full px-3 py-2 bg-yellow-900/40 hover:bg-yellow-900/60 text-yellow-100 border border-yellow-700 rounded-md text-xs inline-flex items-center justify-center"><span class="mr-1.5"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/></svg></span>Restart</button>
                     <button type="button" @click="rebootDevice(device.ip)"
-                        class="col-span-2 w-full px-3 py-2 bg-red-900/40 hover:bg-red-900/60 text-red-100 border border-red-700 rounded-md text-xs">Reboot</button>
+                        class="col-span-2 w-full px-3 py-2 bg-red-900/40 hover:bg-red-900/60 text-red-100 border border-red-700 rounded-md text-xs inline-flex items-center justify-center"><span class="mr-1.5"><svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.636 5.636a9 9 0 1012.728 0M12 3v9"/></svg></span>Reboot</button>
                 </div>
             </div>
         </template>
@@ -485,122 +485,94 @@
                                 x-text="device.module"></td>
                             <td class="hidden xl:table-cell px-4 sm:px-6 py-4 whitespace-nowrap text-sm text-gray-300"
                                 x-text="formatMemory(device.mem_free)"></td>
-                            <td class="px-4 sm:px-6 py-4 whitespace-nowrap text-sm font-medium flex flex-wrap gap-2">
-                                <div class="dropdown" x-data="{ open: false }">
-                                    <button @click="open = !open"
-                                        class="px-3 py-1 bg-blue-900/40 hover:bg-blue-900/60 text-blue-100 rounded-md text-xs border border-blue-700 flex items-center"
-                                        type="button">
-                                        PoGo
-                                        <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"
-                                            xmlns="http://www.w3.org/2000/svg">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                                d="M19 9l-7 7-7-7"></path>
-                                        </svg>
-                                    </button>
-                                    <div x-show="open" @click.away="open = false"
-                                        class="origin-top-right absolute mt-2 w-48 rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-10">
-                                        <div class="py-1 divide-y divide-gray-700">
-                                            <!-- All available versions -->
-                                            <template x-for="version in pogoVersions" :key="`${version.type_label}-${version.version}`">
-                                                <button type="button" @click="apkType = version.apk_type; updateDevicePogo(device.ip, version.version)"
-                                                    class="block px-4 py-2 text-sm text-gray-300 hover:bg-gray-800 w-full text-left flex items-center justify-between">
-                                                    <span x-text="version.type_label + ' ' + version.version"></span>
-                                                    <span class="text-xs px-1.5 py-0.5 rounded text-white"
-                                                        :class="version.apk_type === 'google' ? 'bg-blue-600' : 'bg-purple-600'"
-                                                        x-text="version.apk_type === 'google' ? 'Google' : 'Samsung'"></span>
-                                                </button>
-                                            </template>
-                                            <template x-if="pogoVersions.length === 0">
-                                                <div class="px-4 py-2 text-sm text-gray-500 text-center">
-                                                    Loading versions...
-                                                </div>
-                                            </template>
+                            <td class="px-4 sm:px-6 py-4 whitespace-nowrap text-sm font-medium">
+                                <div class="flex items-center gap-1.5">
+                                    <div class="relative" x-data="{ open: false, menuStyle: '' }"
+                                        @scroll.window="open = false" @resize.window="open = false">
+                                        <button type="button" title="Update PoGo" aria-label="Update PoGo"
+                                            @click="open = !open; if (open) menuStyle = menuPosition($el, 192)"
+                                            class="h-8 w-8 inline-flex items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-offset-0 bg-blue-900/40 hover:bg-blue-900/60 text-blue-100 border-blue-700 focus:ring-blue-500">
+                                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path stroke-linecap="round" d="M3 12h6m6 0h6"/><circle cx="12" cy="12" r="3"/></svg>
+                                        </button>
+                                        <!-- position: fixed so the menu is not clipped by the table's overflow container -->
+                                        <div x-show="open" x-cloak @click.away="open = false" :style="menuStyle"
+                                            class="fixed rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-50">
+                                            <div class="py-1 divide-y divide-gray-700 max-h-72 overflow-y-auto">
+                                                <template x-for="version in pogoVersions" :key="`${version.type_label}-${version.version}`">
+                                                    <button type="button" @click="open = false; apkType = version.apk_type; updateDevicePogo(device.ip, version.version)"
+                                                        class="block px-4 py-2 text-sm text-gray-300 hover:bg-gray-800 w-full text-left flex items-center justify-between">
+                                                        <span x-text="version.type_label + ' ' + version.version"></span>
+                                                        <span class="text-xs px-1.5 py-0.5 rounded text-white"
+                                                            :class="version.apk_type === 'google' ? 'bg-blue-600' : 'bg-purple-600'"
+                                                            x-text="version.apk_type === 'google' ? 'Google' : 'Samsung'"></span>
+                                                    </button>
+                                                </template>
+                                                <template x-if="pogoVersions.length === 0">
+                                                    <div class="px-4 py-2 text-sm text-gray-500 text-center">Loading versions...</div>
+                                                </template>
+                                            </div>
                                         </div>
                                     </div>
-                                </div>
-
-                                <!-- Module Dropdown -->
-                                <div class="dropdown"
-                                    x-data="{ open: false, versions: [], async init() { try { const resp = await fetch('/api/all-module-versions'); const data = await resp.json(); this.versions = (data && data.all) ? data.all.filter(v => v.module_type === 'fork').slice(0, 2) : []; } catch (e) { console.error('Error fetching module versions:', e); this.versions = []; } }, formatDate(dateString) { try { const d = new Date(dateString); return d.toLocaleDateString(); } catch (e) { return dateString; } } }">
-                                    <button @click="open = !open"
-                                        class="px-3 py-1 bg-purple-900/40 hover:bg-purple-900/60 text-purple-100 rounded-md text-xs border border-purple-700 flex items-center"
-                                        type="button">
-                                        Module
-                                        <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"
-                                            xmlns="http://www.w3.org/2000/svg">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                                d="M19 9l-7 7-7-7"></path>
-                                        </svg>
-                                    </button>
-                                    <div x-show="open" @click.away="open = false"
-                                        class="origin-top-right absolute mt-2 w-72 rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-10">
-                                        <div class="py-2 px-2">
-                                            <div class="max-h-60 overflow-y-auto divide-y divide-gray-700">
-                                                <template x-for="version in versions"
-                                                    :key="`${version.module_type}-${version.version}`">
+                                    <div class="relative" x-data="{ open: false, menuStyle: '', versions: [], async init() { try { const resp = await fetch('/api/all-module-versions'); const data = await resp.json(); this.versions = (data && data.all) ? data.all.filter(v => v.module_type === 'fork').slice(0, 2) : []; } catch (e) { console.error('Error fetching module versions:', e); this.versions = []; } }, formatDate(dateString) { try { const d = new Date(dateString); return d.toLocaleDateString(); } catch (e) { return dateString; } } }"
+                                        @scroll.window="open = false" @resize.window="open = false">
+                                        <button type="button" title="Update PIF module" aria-label="Update PIF module"
+                                            @click="open = !open; if (open) menuStyle = menuPosition($el, 288)"
+                                            class="h-8 w-8 inline-flex items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-offset-0 bg-purple-900/40 hover:bg-purple-900/60 text-purple-100 border-purple-700 focus:ring-purple-500">
+                                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75M12 2.714A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z"/></svg>
+                                        </button>
+                                        <!-- position: fixed so the menu is not clipped by the table's overflow container -->
+                                        <div x-show="open" x-cloak @click.away="open = false" :style="menuStyle"
+                                            class="fixed rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-50">
+                                            <div class="py-2 px-2 max-h-72 overflow-y-auto divide-y divide-gray-700">
+                                                <template x-for="version in versions" :key="`${version.module_type}-${version.version}`">
                                                     <button type="button"
-                                                        @click="updateDeviceModule(device.ip, version.version, version.module_type)"
+                                                        @click="open = false; updateDeviceModule(device.ip, version.version, version.module_type)"
                                                         class="block w-full text-left px-4 py-2 text-sm hover:bg-gray-800 transition-colors">
-                                                        <div class="flex justify-between items-center">
+                                                        <div class="flex justify-between items-center gap-2">
                                                             <div>
-                                                                <span class="text-white font-medium"
-                                                                    x-text="version.name"></span>
-                                                                <span class="text-xs text-gray-500 ml-1"
-                                                                    x-text="formatDate(version.published_at)"></span>
+                                                                <span class="text-white font-medium" x-text="version.name"></span>
+                                                                <span class="text-xs text-gray-500 ml-1" x-text="formatDate(version.published_at)"></span>
                                                             </div>
                                                             <span class="px-1.5 py-0.5 text-xs rounded bg-blue-900/40 text-blue-300 border border-blue-800">Fork</span>
                                                         </div>
                                                     </button>
                                                 </template>
-                                                <div x-show="versions.length === 0"
-                                                    class="px-4 py-2 text-sm text-gray-500 text-center">
-                                                    Loading versions...
-                                                </div>
+                                                <div x-show="versions.length === 0" class="px-4 py-2 text-sm text-gray-500 text-center">Loading versions...</div>
                                             </div>
                                         </div>
                                     </div>
-                                </div>
-
-                                <!-- MITM Dropdown -->
-                                <div class="dropdown"
-                                    x-data="{ open: false, versions: [], async init() { try { const resp = await fetch('/api/mitm-versions'); const data = await resp.json(); this.versions = data.versions || []; } catch (e) { console.error('Error fetching MITM versions:', e); this.versions = []; } } }">
-                                    <button @click="open = !open"
-                                        class="px-3 py-1 bg-green-900/40 hover:bg-green-900/60 text-green-100 rounded-md text-xs border border-green-700 flex items-center"
-                                        type="button">
-                                        MITM
-                                        <svg class="w-4 h-4 ml-1" fill="none" stroke="currentColor" viewBox="0 0 24 24"
-                                            xmlns="http://www.w3.org/2000/svg">
-                                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                                d="M19 9l-7 7-7-7"></path>
-                                        </svg>
-                                    </button>
-                                    <div x-show="open" @click.away="open = false"
-                                        class="origin-top-right absolute mt-2 w-48 rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-10">
-                                        <div class="py-1 divide-y divide-gray-700">
-                                            <template x-for="version in versions" :key="version.version">
-                                                <button type="button" @click="updateDeviceMitm(device.ip, version.version, version.path)"
-                                                    class="block px-4 py-2 text-sm text-gray-300 hover:bg-gray-800 w-full text-left">
-                                                    <span x-text="'v' + version.version"></span>
-                                                </button>
-                                            </template>
-                                            <template x-if="versions.length === 0">
-                                                <div class="px-4 py-2 text-sm text-gray-500 text-center">
-                                                    Loading versions...
-                                                </div>
-                                            </template>
+                                    <div class="relative" x-data="{ open: false, menuStyle: '', versions: [], async init() { try { const resp = await fetch('/api/mitm-versions'); const data = await resp.json(); this.versions = data.versions || []; } catch (e) { console.error('Error fetching MITM versions:', e); this.versions = []; } } }"
+                                        @scroll.window="open = false" @resize.window="open = false">
+                                        <button type="button" title="Update MITM" aria-label="Update MITM"
+                                            @click="open = !open; if (open) menuStyle = menuPosition($el, 192)"
+                                            class="h-8 w-8 inline-flex items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-offset-0 bg-green-900/40 hover:bg-green-900/60 text-green-100 border-green-700 focus:ring-green-500">
+                                            <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M7.5 21L3 16.5m0 0L7.5 12M3 16.5h13.5m0-13.5L21 7.5m0 0L16.5 12M21 7.5H7.5"/></svg>
+                                        </button>
+                                        <!-- position: fixed so the menu is not clipped by the table's overflow container -->
+                                        <div x-show="open" x-cloak @click.away="open = false" :style="menuStyle"
+                                            class="fixed rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-50">
+                                            <div class="py-1 divide-y divide-gray-700 max-h-72 overflow-y-auto">
+                                                <template x-for="version in versions" :key="version.version">
+                                                    <button type="button" @click="open = false; updateDeviceMitm(device.ip, version.version, version.path)"
+                                                        class="block px-4 py-2 text-sm text-gray-300 hover:bg-gray-800 w-full text-left">
+                                                        <span x-text="'v' + version.version"></span>
+                                                    </button>
+                                                </template>
+                                                <template x-if="versions.length === 0">
+                                                    <div class="px-4 py-2 text-sm text-gray-500 text-center">Loading versions...</div>
+                                                </template>
+                                            </div>
                                         </div>
                                     </div>
+                                    <button type="button" title="Restart apps" aria-label="Restart apps" @click="restartDevice(device.ip)"
+                                        class="h-8 w-8 inline-flex items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-offset-0 bg-yellow-900/40 hover:bg-yellow-900/60 text-yellow-100 border-yellow-700 focus:ring-yellow-500">
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M16.023 9.348h4.992v-.001M2.985 19.644v-4.992m0 0h4.992m-4.993 0l3.181 3.183a8.25 8.25 0 0013.803-3.7M4.031 9.865a8.25 8.25 0 0113.803-3.7l3.181 3.182m0-4.991v4.99"/></svg>
+                                    </button>
+                                    <button type="button" title="Reboot device" aria-label="Reboot device" @click="rebootDevice(device.ip)"
+                                        class="h-8 w-8 inline-flex items-center justify-center rounded-md border transition-colors focus:outline-none focus:ring-2 focus:ring-offset-0 bg-red-900/40 hover:bg-red-900/60 text-red-100 border-red-700 focus:ring-red-500">
+                                        <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M5.636 5.636a9 9 0 1012.728 0M12 3v9"/></svg>
+                                    </button>
                                 </div>
-
-                                <button type="button" @click="restartDevice(device.ip)"
-                                    class="px-3 py-1 bg-yellow-900/40 hover:bg-yellow-900/60 text-yellow-100 border border-yellow-700 rounded-md text-xs">
-                                    Restart
-                                </button>
-
-                                <button type="button" @click="rebootDevice(device.ip)"
-                                    class="px-3 py-1 bg-red-900/40 hover:bg-red-900/60 text-red-100 border border-red-700 rounded-md text-xs">
-                                    Reboot
-                                </button>
                             </td>
                         </tr>
                     </template>
@@ -953,6 +925,20 @@
             },
 
             // Format runtime value
+            // Style for a position: fixed dropdown menu under (or above) its button,
+            // kept inside the viewport; fixed so the table's overflow does not clip it
+            menuPosition(button, width) {
+                const r = button.getBoundingClientRect();
+                const margin = 8;
+                const maxHeight = 300;
+                const left = Math.max(margin, Math.min(r.right - width, window.innerWidth - width - margin));
+                const below = window.innerHeight - r.bottom;
+                const vertical = (below < maxHeight + margin && r.top > below)
+                    ? `bottom: ${window.innerHeight - r.top + 4}px;`
+                    : `top: ${r.bottom + 4}px;`;
+                return `left: ${left}px; width: ${width}px; ${vertical}`;
+            },
+
             // x/y: workers online in Rotom / RotomMaxWorkers from the device config
             formatWorkers(device) {
                 const online = device.workers_online == null ? '?' : device.workers_online;
