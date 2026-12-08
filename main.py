@@ -5956,6 +5956,30 @@ def _count_device_workers(api_data: dict, device_data: dict):
             allocated += 1
     return allocated, connected
 
+def get_pogo_started_at(device_id: str, package: str = "com.nianticlabs.pokemongo"):
+    """
+    Returns when the PoGo process was started on the device (unix timestamp),
+    or None if it is not running or cannot be read. Computed from the process
+    start time in /proc/<pid>/stat (clock ticks since boot, 100/s on Android)
+    and /proc/uptime, so it survives Rotomina restarts.
+    """
+    try:
+        script = (
+            f"pid=$(pidof {package} | cut -d' ' -f1); "
+            "[ -n \"$pid\" ] && echo $(cut -d' ' -f22 /proc/$pid/stat) $(cut -d' ' -f1 /proc/uptime)"
+        )
+        result = adb_pool.execute_command(device_id, ["adb", "shell", script], timeout=5)
+        parts = result.stdout.split()
+        if result.returncode != 0 or len(parts) != 2:
+            return None
+        start_ticks, uptime = int(parts[0]), float(parts[1])
+        elapsed = uptime - start_ticks / 100.0
+        if elapsed < 0:
+            return None
+        return time.time() - elapsed
+    except Exception:
+        return None
+
 def _find_api_device(api_data: dict, device_id: str, display_name: str):
     """
     Finds the entry of a device in the Rotom API response, by the device name
@@ -6201,6 +6225,31 @@ async def update_api_status():
                         device_runtimes[device_id]["last_runtime"] = previous_runtime
                         device_runtimes[device_id]["start_time"] = None
                 
+                # Runtime = how long PoGo has been running on the device, read via ADB
+                # (the counter above only knows since when Rotomina sees it alive and
+                # restarts at 0 whenever Rotomina restarts). Re-read every minute to
+                # also catch PoGo restarts that the API never reported as offline.
+                runtime_info = device_runtimes[device_id]
+                if is_alive and adb_status and (
+                        current_time - runtime_info.get("measured_at", 0) > 60 or not prev_is_alive):
+                    pogo_package = (dev.get("furtif_config") or {}).get("PackageName") or "com.nianticlabs.pokemongo"
+                    started_at = await asyncio.get_event_loop().run_in_executor(
+                        None, get_pogo_started_at, device_id, pogo_package
+                    )
+                    runtime_info["measured_at"] = current_time
+                    if started_at:
+                        previous_start = runtime_info.get("start_time")
+                        # PoGo restarted since the last measure: keep how long the previous run lasted
+                        if (runtime_info.get("measured") and previous_start
+                                and started_at - previous_start > 60):
+                            runtime_info["last_runtime"] = started_at - previous_start
+                            log(f"PoGo restarted, previous runtime: {format_runtime(runtime_info['last_runtime'])}", device_id, "MONITOR")
+                        runtime_info["start_time"] = started_at
+                        runtime_info["measured"] = True
+                        current_runtime = current_time - started_at
+                elif is_alive and runtime_info.get("measured") and runtime_info.get("start_time"):
+                    current_runtime = current_time - runtime_info["start_time"]
+
                 # Update device status cache with all values
                 device_status_cache[device_id] = {
                     "is_alive": is_alive,
