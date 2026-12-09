@@ -1151,6 +1151,11 @@ async def watch_back_online(device_id: str, device_name: str, timeout: int = 300
             if status.get("offline_announced"):
                 # An offline was announced: the monitor sends the matching online itself
                 return
+            if status.get("last_online_notification", 0) > started:
+                # The monitor already announced "online" meanwhile (e.g. its first check
+                # after Rotomina started): do not send it a second time
+                log("Online already announced by the monitor - watcher stopped", device_id, "MONITOR")
+                return
             if not status.get("api_alive", status.get("is_alive", False)):
                 saw_drop = True
                 continue
@@ -1159,6 +1164,10 @@ async def watch_back_online(device_id: str, device_name: str, timeout: int = 300
             if saw_drop or status.get("api_alive_changed", 0) > started or time.time() - started >= 90:
                 log("Back online after restart - notification sent", device_id, "MONITOR")
                 await notify_device_online(device_name, device_id)
+                # Let the status monitor know, so it does not announce the same "online" again
+                status = device_status_cache.setdefault(device_id, {})
+                status["last_online_notification"] = time.time()
+                status["offline_announced"] = False
                 return
         log(f"Not back online {timeout}s after restart", device_id, "MONITOR")
         await notify_event(f"{device_name} not back online after restart",
@@ -1276,15 +1285,25 @@ async def validate_device_token(token: str, bypass_cache: bool = False) -> Tuple
                     except Exception as e:
                         log(f"Failed to save device token from API: {e}", None, "ERROR")
 
-                # Cache the result
-                _token_validation_cache[token_stripped] = (success, message, time.time())
-
                 if success:
+                    # Only successes are cached: a failure must be re-checked next time,
+                    # otherwise one bad answer blocks app starts for TOKEN_CACHE_TTL
+                    _token_validation_cache[token_stripped] = (True, message, time.time())
                     log(f"Token validated successfully: {message}", None, "CONFIG")
                     return (True, message)
-                else:
-                    log(f"Token validation failed: {message}", None, "CONFIG")
-                    return (False, message)
+
+                # The API sometimes answers success=false for a transient server-side
+                # problem (e.g. "User validation error" right after a boot): ask again
+                # before reporting the token as invalid
+                if attempt < max_retries - 1:
+                    wait_time = 5 * (attempt + 1)  # 5s, 10s
+                    log(f"Token validation failed: {message}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
+                    await asyncio.sleep(wait_time)
+                    continue
+
+                _token_validation_cache.pop(token_stripped, None)
+                log(f"Token validation failed: {message}", None, "CONFIG")
+                return (False, message)
 
         except httpx.TimeoutException:
             if attempt < max_retries - 1:
@@ -5676,8 +5695,12 @@ async def optimized_device_monitoring():
                     # Announce the state found at startup, so Discord does not keep
                     # showing the state from before Rotomina was restarted
                     if is_alive:
-                        await notify_device_online(display_name, device_id)
-                        status["last_online_notification"] = current_time
+                        # Skip if "online" was just announced (e.g. by watch_back_online after an update)
+                        if current_time - last_online_notification > notification_cooldown:
+                            await notify_device_online(display_name, device_id)
+                            status["last_online_notification"] = current_time
+                        else:
+                            log("Online already announced recently - skipping startup notification", device_id, "MONITOR")
                     else:
                         await notify_device_offline(display_name, device_id)
                         status["last_offline_notification"] = current_time
