@@ -5673,7 +5673,15 @@ async def optimized_device_monitoring():
                     # Initialize status without sending notifications
                     device_last_status[device_id] = {"is_alive": is_alive}
                     log(f"Status tracking initialized: is_alive={is_alive}", device_id, "MONITOR")
-                    # Store this status in cache without notification
+                    # Announce the state found at startup, so Discord does not keep
+                    # showing the state from before Rotomina was restarted
+                    if is_alive:
+                        await notify_device_online(display_name, device_id)
+                        status["last_online_notification"] = current_time
+                    else:
+                        await notify_device_offline(display_name, device_id)
+                        status["last_offline_notification"] = current_time
+                        status["offline_announced"] = True
                     status["last_status_change"] = current_time
                     device_status_cache[device_id] = status
                     continue
