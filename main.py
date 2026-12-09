@@ -1365,6 +1365,15 @@ def check_adb_connection(device_id: str) -> tuple[bool, str]:
     """
     device_id = format_device_id(device_id)
     is_network_device = ":" in device_id and all(c.isdigit() or c == '.' or c == ':' for c in device_id)
+
+    # Never reset the connection of a device that is being updated. The retry
+    # path below runs "adb disconnect" + "adb connect", and a transport reset
+    # in the middle of an install aborts the install session (seen as
+    # "adb: failed to create session"). Background status checks now run in
+    # worker threads, so they can overlap with an install - this guard keeps
+    # them from interfering.
+    if devices_in_update.get(device_id, {}).get("in_update"):
+        return True, ""
     
     # Retry connection attempts with backoff
     for attempt in range(3):
@@ -6103,17 +6112,46 @@ async def update_api_status():
                 await asyncio.sleep(60)
                 continue
                 
+            # If the Rotom API sits behind Cloudflare Access, a plain basic-auth
+            # request is answered with a 302 to the Cloudflare login page. A
+            # Cloudflare Access *service token* lets this server authenticate
+            # non-interactively. Optional config.json keys:
+            #   "rotomApiCfClientId", "rotomApiCfClientSecret"
+            # Redirects are deliberately NOT followed: following one would just
+            # land on the login page and fail later with a confusing JSON error.
+            api_headers = {}
+            # Environment variables CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET
+            # take precedence: config.json is rewritten constantly by the app
+            # (and restored from .json.bak if it ever fails to parse), so keys
+            # added there by hand are easily lost.
+            cf_id = (os.environ.get("CF_ACCESS_CLIENT_ID") or config.get("rotomApiCfClientId", "")).strip()
+            cf_secret = (os.environ.get("CF_ACCESS_CLIENT_SECRET") or config.get("rotomApiCfClientSecret", "")).strip()
+            if cf_id and cf_secret:
+                api_headers["CF-Access-Client-Id"] = cf_id
+                api_headers["CF-Access-Client-Secret"] = cf_secret
+
             async with httpx.AsyncClient() as client:
                 auth = (config["rotomApiUser"], config["rotomApiPass"])
                 response = await client.get(
                     config["rotomApiUrl"], 
                     auth=auth, 
+                    headers=api_headers,
                     timeout=10
                 )
                 
                 # Check for successful response
                 if response.status_code != 200:
-                    log(f"API returned status code {response.status_code}", None, "API")
+                    location = response.headers.get("location", "")
+                    if "cloudflareaccess.com" in location:
+                        if api_headers:
+                            hint = " - blocked by Cloudflare Access login even though a service token was sent (token rejected, or the Access policy for it is not Service Auth)"
+                        else:
+                            hint = " - blocked by Cloudflare Access login and NO service token is loaded (set CF_ACCESS_CLIENT_ID / CF_ACCESS_CLIENT_SECRET environment variables and restart)"
+                    elif location:
+                        hint = f" (redirect to {location})"
+                    else:
+                        hint = ""
+                    log(f"API returned status code {response.status_code}{hint}", None, "API")
                     await asyncio.sleep(60)
                     continue
                     
@@ -6129,7 +6167,14 @@ async def update_api_status():
                 device_id = dev["ip"]  # This can be either IP:port or serial number
                 
                 # Find matching device data in the API response
-                details = get_device_details(device_id)
+                # get_device_details() does blocking ADB/version lookups and a
+                # config save. Run it in a worker thread: called inline here it
+                # held the event loop for the whole device list on every cold
+                # start, so the web server could not answer until ALL devices
+                # had been checked.
+                details = await asyncio.get_event_loop().run_in_executor(
+                    None, get_device_details, device_id
+                )
                 device_data = _find_api_device(api_data, device_id, details.get("display_name", ""))
                 
                 if not device_data:
@@ -6414,7 +6459,9 @@ async def get_status_data(apk_type: str = "google"):
     for dev in config["devices"]:
         ip = dev["ip"]
         status = device_status_cache.get(ip, {})
-        details = get_device_details(ip)
+        details = await asyncio.get_event_loop().run_in_executor(
+            None, get_device_details, ip
+        )
         current_runtime = status.get("runtime")
         last_runtime = status.get("last_runtime")
         runtime_formatted = format_runtime(current_runtime) if current_runtime is not None else "N/A"
@@ -6771,7 +6818,9 @@ async def status_page(request: Request, apk_type: str = "google"):
     for dev in config["devices"]:
         ip = dev["ip"]
         status = device_status_cache.get(ip, {})
-        details = get_device_details(ip)
+        details = await asyncio.get_event_loop().run_in_executor(
+            None, get_device_details, ip
+        )
         
         default_status = {
             "is_alive": False,
