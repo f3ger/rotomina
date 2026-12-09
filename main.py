@@ -1151,6 +1151,11 @@ async def watch_back_online(device_id: str, device_name: str, timeout: int = 300
             if status.get("offline_announced"):
                 # An offline was announced: the monitor sends the matching online itself
                 return
+            if status.get("last_online_notification", 0) > started:
+                # The monitor already announced "online" meanwhile (e.g. its first check
+                # after Rotomina started): do not send it a second time
+                log("Online already announced by the monitor - watcher stopped", device_id, "MONITOR")
+                return
             if not status.get("api_alive", status.get("is_alive", False)):
                 saw_drop = True
                 continue
