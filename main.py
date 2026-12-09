@@ -1133,7 +1133,7 @@ _back_online_watchers = set()  # device ids with a watch_back_online() task runn
 
 async def watch_back_online(device_id: str, device_name: str, timeout: int = 300):
     """
-    After a manual restart, sends "Device Online" once the Rotom API reports the
+    After a manual restart or a PoGo update, sends "Device Online" once the Rotom API reports the
     device alive again. The device drops for a few seconds while restarting, which
     the status loop's 60s grace period hides, so the monitor never sees an
     offline -> online change and would never announce it.
@@ -3441,6 +3441,9 @@ async def _optimized_perform_installation_impl(device_ip: str, apk_path: Path, a
                 log("App started after update", device_ip, "UPDATE")
                 # Send success notification
                 await notify_update_installed(device_name, device_ip, "Pokemon GO", version)
+                # The status monitor skips devices while they update, so it never sees
+                # the drop/return: announce "Device Online" once the API reports it alive
+                asyncio.create_task(watch_back_online(device_ip, device_name))
             else:
                 log("Failed to start app after update", device_ip, "ERROR")
                 await notify_event(f"PoGo {version} installed on {device_name} but app failed to start",
@@ -5670,7 +5673,15 @@ async def optimized_device_monitoring():
                     # Initialize status without sending notifications
                     device_last_status[device_id] = {"is_alive": is_alive}
                     log(f"Status tracking initialized: is_alive={is_alive}", device_id, "MONITOR")
-                    # Store this status in cache without notification
+                    # Announce the state found at startup, so Discord does not keep
+                    # showing the state from before Rotomina was restarted
+                    if is_alive:
+                        await notify_device_online(display_name, device_id)
+                        status["last_online_notification"] = current_time
+                    else:
+                        await notify_device_offline(display_name, device_id)
+                        status["last_offline_notification"] = current_time
+                        status["offline_announced"] = True
                     status["last_status_change"] = current_time
                     device_status_cache[device_id] = status
                     continue
