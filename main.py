@@ -5804,23 +5804,11 @@ async def optimized_device_monitoring():
                         # Low memory restarts are already announced by notify_memory_restart
                         if not is_alive:
                             await notify_apps_restarted(display_name, device_id, restart_reason)
-                        # Important: Update the status in the cache
-                        device_status_cache[device_id]["is_alive"] = True
-                        
-                        # This is a system restart, not a status change from the API
-                        # If it was offline before, we should send "back online" notification
-                        if not was_alive:
-                            if status.get("offline_announced") or current_time - status.get("last_online_notification", 0) > notification_cooldown:
-                                log("Online notification sent after restart", device_id, "MONITOR")
-                                await notify_device_online(display_name, device_id)
-                                status["last_online_notification"] = current_time
-                                status["offline_announced"] = False
-                                device_status_cache[device_id] = status
-                            else:
-                                log("Online notification in cooldown", device_id, "MONITOR")
-                        # The device is alive now: record it so the next API poll
-                        # reporting it alive is not seen as a new offline->online change
-                        is_alive = True
+                        # Do not mark the device alive here: the apps were only just
+                        # started. If it was offline, last status stays offline, so the
+                        # next API poll reporting it alive is seen as an offline->online
+                        # change and sends "Device Online" (the offline announced in this
+                        # same check would otherwise never be answered)
                     else:
                         log("App restart failed", device_id, "ERROR")
                         await notify_apps_restart_failed(display_name, device_id, restart_reason)
