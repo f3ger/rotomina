@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 import httpx
 import zipfile
+from urllib.parse import quote
 import shutil
 import datetime
 import threading
@@ -406,35 +407,21 @@ class VersionManager:
             except Exception as e:
                 log(f"MITM version error: {str(e)}", device_id, "ERROR")
             
-            # Try Fix module
-            try:
-                fix_cmd = f'adb -s {device_id} shell "su -c \'cat /data/adb/modules/playintegrityfix/module.prop\'"'
-                fix_result = subprocess.run(fix_cmd, shell=True, capture_output=True, text=True, timeout=10)
-                if fix_result.returncode == 0 and fix_result.stdout:
-                    version_match = re.search(r'version=v?(\d+(?:\.\d+)?.*|v?\d+)', fix_result.stdout)
-                    if version_match:
-                        module_version = version_match.group(1).strip()
-                        version_info["module_version"] = f"Fix {module_version}"
+            # Try PlayIntegrity module (Fix or Fork, told apart by module.prop)
+            for module_id in PIF_MODULE_IDS:
+                try:
+                    module_cmd = f'adb -s {device_id} shell "su -c \'cat /data/adb/modules/{module_id}/module.prop\'"'
+                    module_result = subprocess.run(module_cmd, shell=True, capture_output=True, text=True, timeout=10)
+                    module_prop = parse_module_prop(module_result.stdout) if module_result.returncode == 0 else {}
+                    if module_prop.get("version"):
+                        version_info["module_version"] = f"{module_kind(module_prop)} {module_version_text(module_prop)}"
+                        version_info["module_prop"] = module_prop
                         log(f"Module: {version_info['module_version']}", device_id, "VERSION")
                         success = True
-            except Exception as e:
-                log(f"Fix module version error: {str(e)}", device_id, "ERROR")
-            
-            # Try Fork module if Fix not found
-            if version_info["module_version"] == "N/A":
-                try:
-                    fork_cmd = f'adb -s {device_id} shell "su -c \'cat /data/adb/modules/playintegrityfork/module.prop\'"'
-                    fork_result = subprocess.run(fork_cmd, shell=True, capture_output=True, text=True, timeout=10)
-                    if fork_result.returncode == 0 and fork_result.stdout:
-                        version_match = re.search(r'version=v?(\d+(?:\.\d+)?.*|v?\d+)', fork_result.stdout)
-                        if version_match:
-                            module_version = version_match.group(1).strip()
-                            version_info["module_version"] = f"Fork {module_version}"
-                            log(f"Module: {version_info['module_version']}", device_id, "VERSION")
-                            success = True
+                        break
                 except Exception as e:
-                    log(f"Fork module version error: {str(e)}", device_id, "ERROR")
-            
+                    log(f"Module version error ({module_id}): {str(e)}", device_id, "ERROR")
+
             # Update cache if we got at least one value
             if success:
                 with self.version_lock:
@@ -497,90 +484,6 @@ class VersionManager:
                 
         return devices_to_update
     
-def get_devices_needing_module_update(self, latest_version, module_type="fork"):
-        """
-        Finds devices needing a PlayIntegrityFork module update
-        
-        Args:
-            latest_version: The latest available module version
-            module_type: Deprecated, always uses "fork"
-            
-        Returns:
-            list: List of device IDs needing update
-        """
-        config = load_config()
-        devices_to_update = []
-        
-        log(f"Checking {len(config.get('devices', []))} devices for FORK module updates", None, "UPDATE")
-        
-        # Get a set of device IPs from the config for faster lookup
-        config_device_ips = {dev["ip"] for dev in config.get("devices", [])}
-        
-        for device in config.get("devices", []):
-            device_id = device["ip"]
-            
-            # Skip devices that are not in the config (this is a safety check)
-            if device_id not in config_device_ips:
-                log("Not found in config, skipping update check", device_id, "UPDATE")
-                continue
-            
-            # Check ADB connection only once per device
-            connected, error = check_adb_connection(device_id)
-            if not connected:
-                log(f"ADB not reachable, skipping update check: {error}", device_id, "UPDATE")
-                continue
-                
-            # Get version info from cache (no force refresh)
-            version_info = self.get_version_info(device_id, force_refresh=False)
-            
-            if not version_info:
-                log("No version information available", device_id, "VERSION")
-                continue
-                
-            installed_module = version_info.get("module_version", "N/A").strip()
-            
-            # Skip devices without any module installed
-            if installed_module == "N/A":
-                log("No PlayIntegrity module found, skipping", device_id, "UPDATE")
-                continue
-                
-            module_is_fork = "Fork" in installed_module
-            
-            # Skip devices with Fix module - only update Fork devices
-            if not module_is_fork:
-                log("Has Fix module, skipping (only Fork devices are updated)", device_id, "UPDATE")
-                continue
-            
-            # Extract current version
-            version_match = re.search(r'Fork\s+v?(\d+(?:\.\d+)?.*|v?\d+)', installed_module)
-                
-            if version_match:
-                current_version = version_match.group(1)
-                log(f"Module version: {current_version}, available: {latest_version}", device_id, "VERSION")
-                
-                # Compare version numbers
-                try:
-                    current_tuple = parse_version(current_version)
-                    new_tuple = parse_version(latest_version)
-                    
-                    if current_tuple < new_tuple:
-                        log(f"Update needed: {current_version} -> {latest_version}", device_id, "UPDATE")
-                        devices_to_update.append(device_id)
-                    else:
-                        log("Already has latest version, skipping update", device_id, "UPDATE")
-                except (ValueError, AttributeError):
-                    log("Invalid version format for comparison", device_id, "ERROR")
-            else:
-                log(f"Could not parse version from {installed_module}, scheduling update", device_id, "UPDATE")
-                devices_to_update.append(device_id)
-                
-        log(f"Found {len(devices_to_update)} devices needing FORK module update", None, "UPDATE")
-        
-        # Final verification that all devices to update are in the config
-        devices_to_update = [dev for dev in devices_to_update if dev in config_device_ips]
-        
-        return devices_to_update
-
 # Global instance
 version_manager = VersionManager()
 
@@ -651,6 +554,7 @@ def load_config():
         "devices": [],
         "users": [],
         "discord_webhook_url": "",
+        "vps_mode": "auto",
         "pif_auto_update_enabled": True,
         "pogo_auto_update_enabled": True,
         "pif_module_sources": [
@@ -715,6 +619,7 @@ def load_config():
         config.setdefault("pif_auto_update_enabled", True)
         config.setdefault("pogo_auto_update_enabled", True)
         config.setdefault("device_token", "")
+        config.setdefault("vps_mode", "auto")
         config.setdefault("discord_bot_token", "")
         config.setdefault("discord_bot_channel_id", "")
         config.setdefault("discord_bot_role_id", "")
@@ -1210,6 +1115,260 @@ async def notify_update_failed(device_name: str, ip: str, update_type: str, reas
                        "Update Failed", DISCORD_COLOR_RED)
 
 
+# ─────────────────────────── VPS Server Selection ───────────────────────────
+# Every request to the Protomines backend (token validation, MapWorld download)
+# goes through vps_call()/vps_request(), which pick the server from the
+# "vps_mode" setting: auto (Main first, Rescue as fallback), main or rescue.
+
+VPS_SERVERS = {
+    "main": {"name": "Main VPS", "host": "protomines.ddns.net"},
+    "rescue": {"name": "Rescue VPS", "host": "protomines.zapto.org"},
+}
+VPS_MODES = ("auto", "main", "rescue")
+VPS_TOKEN_PATH = "/api/access/get_access_status.php"
+VPS_MAPWORLD_PATH = "/apk/MapWorld-release.zip"
+VPS_CONNECT_TIMEOUT = 5       # seconds; a blocked server usually drops packets silently
+VPS_PROBE_TIMEOUT = 8         # seconds for one health check request
+VPS_CHECK_INTERVAL = 60       # seconds between two health checks
+VPS_FAILBACK_SUCCESSES = 3    # consecutive good checks of Main before returning to it
+VPS_FAILBACK_COOLDOWN = 600   # minimum seconds on Rescue before returning to Main
+
+
+class VPSUnavailable(Exception):
+    """The server answered, but not with the Protomines service (block page, 403, 5xx...)."""
+    def __init__(self, message: str, response: Optional[httpx.Response] = None):
+        super().__init__(message)
+        self.response = response
+
+
+def _ensure_vps_response(response: httpx.Response, expect: str) -> None:
+    """
+    Raises VPSUnavailable when the response does not come from a working service.
+    expect: "api" (JSON object with a "success" field) or "file" (a download).
+    Other errors such as 404 are left to the caller: the server itself is up.
+    """
+    status = response.status_code
+    if status in (403, 408, 429, 451) or status >= 500:
+        raise VPSUnavailable(f"HTTP {status}", response)
+    if status != 200:
+        return
+    if expect == "api":
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or "success" not in body:
+            raise VPSUnavailable("unexpected response (not the Protomines API)", response)
+    elif "text/html" in response.headers.get("content-type", "").lower():
+        raise VPSUnavailable("HTML page received instead of the file", response)
+
+
+class VPSManager:
+    """Tracks the health of both servers and decides which one is active."""
+
+    def __init__(self):
+        self.health = {
+            key: {"online": None, "error": "", "last_check": None, "successes": 0}
+            for key in VPS_SERVERS
+        }
+        self._auto_active = "main"
+        self._switched_at = 0.0       # time.monotonic() of the last automatic switch
+        self.fallback_since = None    # unix time, for the UI
+        self.fallback_reason = ""
+        self._check_lock = asyncio.Lock()
+
+    @property
+    def mode(self) -> str:
+        mode = load_config().get("vps_mode", "auto")
+        return mode if mode in VPS_MODES else "auto"
+
+    @property
+    def active(self) -> str:
+        mode = self.mode
+        return self._auto_active if mode == "auto" else mode
+
+    def candidates(self) -> List[str]:
+        """Servers to try for a request, in order. Only Auto has a second one."""
+        mode = self.mode
+        if mode != "auto":
+            return [mode]
+        return [self._auto_active] + [key for key in VPS_SERVERS if key != self._auto_active]
+
+    def set_mode(self, mode: str) -> None:
+        """Saves the mode; the next request already uses it."""
+        config = load_config()
+        config["vps_mode"] = mode
+        save_config(config)
+        # Auto starts again from Main, unless it is already known to be down
+        self._auto_active = "main"
+        self.fallback_since = None
+        self.fallback_reason = ""
+        if mode == "auto":
+            self._evaluate()
+        # A validation result obtained from the previous server must not be reused
+        _token_validation_cache.clear()
+        log(f"VPS mode set to '{mode}', active server: {VPS_SERVERS[self.active]['host']}", None, "CONFIG")
+
+    def record(self, key: str, online: bool, error: str = "", probe: bool = False) -> None:
+        """Stores a health result, from a periodic check or from a real request."""
+        state = self.health[key]
+        if state["online"] != online:
+            log(f"{VPS_SERVERS[key]['name']} is {'online' if online else f'offline: {error}'}",
+                None, "INFO" if online else "WARNING")
+        state["online"] = online
+        state["error"] = "" if online else error
+        state["last_check"] = time.time()
+        if not online:
+            state["successes"] = 0
+        elif probe:
+            state["successes"] += 1
+
+    def switch_to(self, key: str, reason: str) -> None:
+        """Changes the active server of the Auto mode."""
+        if self.mode != "auto" or self._auto_active == key:
+            return
+        self._auto_active = key
+        self._switched_at = time.monotonic()
+        if key == "rescue":
+            self.fallback_since = time.time()
+            self.fallback_reason = reason
+        else:
+            self.fallback_since = None
+            self.fallback_reason = ""
+        log(f"VPS auto mode switched to {VPS_SERVERS[key]['name']}: {reason}", None, "WARNING")
+
+    def _evaluate(self) -> None:
+        """Applies the Auto rules to the last known health of both servers."""
+        main, rescue = self.health["main"], self.health["rescue"]
+        if self._auto_active == "main":
+            if main["online"] is False and rescue["online"]:
+                self.switch_to("rescue", f"Main unavailable ({main['error']})")
+        elif main["online"]:
+            if rescue["online"] is False:
+                self.switch_to("main", "Rescue unavailable, Main online")
+            elif (main["successes"] >= VPS_FAILBACK_SUCCESSES
+                    and time.monotonic() - self._switched_at >= VPS_FAILBACK_COOLDOWN):
+                self.switch_to("main", "Main is stable again")
+
+    async def _probe(self, key: str) -> Tuple[bool, str]:
+        """
+        Checks that the API really answers, not just DNS or the TCP port. A GET
+        without token gets a small JSON refusal. One retry, so that a single
+        lost packet does not count as an outage.
+        """
+        error = ""
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(2)
+            try:
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(
+                        f"https://{VPS_SERVERS[key]['host']}{VPS_TOKEN_PATH}",
+                        timeout=httpx.Timeout(VPS_PROBE_TIMEOUT, connect=VPS_CONNECT_TIMEOUT)
+                    )
+                _ensure_vps_response(response, "api")
+                if response.status_code == 200:
+                    return True, ""
+                error = f"HTTP {response.status_code}"
+            except Exception as e:
+                error = str(e) or type(e).__name__
+        return False, error
+
+    async def check(self) -> None:
+        """Checks both servers (also in manual mode, for the Settings page)."""
+        async with self._check_lock:
+            keys = list(VPS_SERVERS)
+            results = await asyncio.gather(*(self._probe(key) for key in keys))
+            for key, (online, error) in zip(keys, results):
+                self.record(key, online, error, probe=True)
+            if self.mode == "auto":
+                self._evaluate()
+
+    def status(self) -> dict:
+        """State shown in the Settings page."""
+        mode, active = self.mode, self.active
+        fallback = mode == "auto" and active == "rescue"
+        return {
+            "mode": mode,
+            "active": active,
+            "active_host": VPS_SERVERS[active]["host"],
+            "fallback": fallback,
+            "fallback_since": self.fallback_since if fallback else None,
+            "fallback_reason": self.fallback_reason if fallback else "",
+            "servers": {
+                key: {
+                    **server,
+                    "online": self.health[key]["online"],
+                    "error": self.health[key]["error"],
+                    "last_check": self.health[key]["last_check"],
+                }
+                for key, server in VPS_SERVERS.items()
+            },
+        }
+
+
+vps_manager = VPSManager()
+
+
+def get_active_vps() -> str:
+    """Host name of the server currently in use."""
+    return VPS_SERVERS[vps_manager.active]["host"]
+
+
+async def vps_call(operation):
+    """
+    Runs `await operation(base_url)` against the active server. In Auto mode, if
+    that server is unavailable, runs it once more against the other one and, when
+    that works, makes it the active server. Never tries more than two servers;
+    the last error is raised when none works.
+    """
+    last_error = None
+    for key in vps_manager.candidates():
+        try:
+            result = await operation(f"https://{VPS_SERVERS[key]['host']}")
+        except (httpx.RequestError, VPSUnavailable) as e:
+            error = str(e) or type(e).__name__
+            vps_manager.record(key, False, error)
+            log(f"Request to {VPS_SERVERS[key]['name']} failed: {error}", None, "WARNING")
+            last_error = e
+            continue
+        vps_manager.record(key, True)
+        if last_error is not None:
+            vps_manager.switch_to(key, f"Request failed ({str(last_error) or type(last_error).__name__})")
+        return result
+    raise last_error
+
+
+async def vps_request(method: str, path: str, expect: str, timeout: float, **kwargs) -> httpx.Response:
+    """Sends one request to the active server, with the fallback of vps_call()."""
+    async def operation(base_url: str) -> httpx.Response:
+        async with httpx.AsyncClient() as client:
+            response = await client.request(
+                method, base_url + path,
+                timeout=httpx.Timeout(timeout, connect=VPS_CONNECT_TIMEOUT), **kwargs
+            )
+        _ensure_vps_response(response, expect)
+        return response
+
+    try:
+        return await vps_call(operation)
+    except VPSUnavailable as e:
+        # Plain HTTP errors are handled by the callers, which check the status code
+        if e.response is not None and e.response.status_code != 200:
+            return e.response
+        raise
+
+
+async def vps_monitor_task():
+    """Periodically checks both servers, to detect outages and the return of Main."""
+    while True:
+        try:
+            await vps_manager.check()
+        except Exception as e:
+            log(f"VPS check error: {e}", None, "ERROR")
+        await asyncio.sleep(VPS_CHECK_INTERVAL)
+
+
 # Token Validation Functions
 
 # Cache for token validation results: {token_hash: (is_valid, message, timestamp)}
@@ -1243,67 +1402,62 @@ async def validate_device_token(token: str, bypass_cache: bool = False) -> Tuple
             log(f"Token validation from cache: valid={cached_valid}", None, "CONFIG")
             return (cached_valid, cached_msg)
 
-    # Fixed internal validation URL
-    validation_url = "https://protomines.ddns.net/api/access/get_access_status.php"
-
     max_retries = 3
     for attempt in range(max_retries):
         try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    validation_url,
-                    json={"encoded_token": token_stripped},
-                    headers={"Content-Type": "application/json"},
-                    timeout=15
-                )
+            # Server chosen by the VPS selection, with automatic fallback in Auto mode
+            response = await vps_request(
+                "POST", VPS_TOKEN_PATH, expect="api", timeout=15,
+                json={"encoded_token": token_stripped}
+            )
 
-                if response.status_code >= 500 and attempt < max_retries - 1:
-                    wait_time = 2 ** attempt  # 1s, 2s
-                    log(f"Token validation API returned {response.status_code}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
-                    await asyncio.sleep(wait_time)
-                    continue
+            if response.status_code >= 500 and attempt < max_retries - 1:
+                wait_time = 2 ** attempt  # 1s, 2s
+                log(f"Token validation API returned {response.status_code}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
+                await asyncio.sleep(wait_time)
+                continue
 
-                if response.status_code != 200:
-                    log(f"Token validation API returned status {response.status_code}", None, "ERROR")
-                    return (False, f"API error: HTTP {response.status_code}")
+            if response.status_code != 200:
+                log(f"Token validation API returned status {response.status_code}", None, "ERROR")
+                return (False, f"API error: HTTP {response.status_code}")
 
-                result = response.json()
+            result = response.json()
 
-                success = result.get("success", False)
-                message = result.get("message", "Unknown response")
-                # Optional: If the API returns specific access levels or device tokens, they can be handled here (added in 3.00+)
-                device_token = result.get("device_token", None)
+            success = result.get("success", False)
+            message = result.get("message", "Unknown response")
+            # Optional: If the API returns specific access levels or device tokens, they can be handled here (added in 3.00+)
+            device_token = result.get("device_token", None)
 
-                # If a device_token was returned from the API, save it to config
-                if device_token:
-                    try:
-                        config = load_config()
-                        if config.get("device_token") != device_token:
-                            config["device_token"] = device_token
-                            save_config(config)
-                            log("Device token updated from API response", None, "CONFIG")
-                    except Exception as e:
-                        log(f"Failed to save device token from API: {e}", None, "ERROR")
+            # If a device_token was returned from the API, save it to config
+            if device_token:
+                try:
+                    config = load_config()
+                    if config.get("device_token") != device_token:
+                        config["device_token"] = device_token
+                        save_config(config)
+                        log("Device token updated from API response", None, "CONFIG")
+                except Exception as e:
+                    log(f"Failed to save device token from API: {e}", None, "ERROR")
 
-                if success:
-                    # Only successes are cached: a failure must be re-checked next time,
-                    # otherwise one bad answer blocks app starts for TOKEN_CACHE_TTL
-                    _token_validation_cache[token_stripped] = (True, message, time.time())
-                    log(f"Token validated successfully: {message}", None, "CONFIG")
-                    return (True, message)
+            if success:
+                # Only successes are cached: a failure must be re-checked next time,
+                # otherwise one bad answer blocks app starts for TOKEN_CACHE_TTL
+                _token_validation_cache[token_stripped] = (True, message, time.time())
+                log(f"Token validated successfully: {message}", None, "CONFIG")
+                return (True, message)
 
-                # The API sometimes answers success=false for a transient server-side
-                # problem (e.g. "User validation error" right after a boot): ask again
-                # before reporting the token as invalid
-                if attempt < max_retries - 1:
-                    wait_time = 5 * (attempt + 1)  # 5s, 10s
-                    log(f"Token validation failed: {message}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
-                    await asyncio.sleep(wait_time)
-                    continue
+            # The API sometimes answers success=false for a transient server-side
+            # problem (e.g. "User validation error" right after a boot): ask again
+            # before reporting the token as invalid
+            if attempt < max_retries - 1:
+                wait_time = 5 * (attempt + 1)  # 5s, 10s
+                log(f"Token validation failed: {message}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
+                await asyncio.sleep(wait_time)
+                continue
 
-                _token_validation_cache.pop(token_stripped, None)
-                log(f"Token validation failed: {message}", None, "CONFIG")
-                return (False, message)
+            _token_validation_cache.pop(token_stripped, None)
+            log(f"Token validation failed: {message}", None, "CONFIG")
+            return (False, message)
 
         except httpx.TimeoutException:
             if attempt < max_retries - 1:
@@ -3220,10 +3374,10 @@ async def reclaim_storage(device_id: str) -> bool:
         return False
 
 async def reboot_and_wait(device_id: str) -> bool:
-    """Reboots device to reclaim storage after uninstall, waits for reconnect."""
+    """Reboots device (storage reclaim, module installation), waits for reconnect and boot completion."""
     device_id = format_device_id(device_id)
     try:
-        log("Rebooting device to reclaim storage", device_id, "UPDATE")
+        log("Rebooting device", device_id, "UPDATE")
         adb_pool.execute_command(device_id, ["adb", "reboot"])
 
         # Invalidate ADB connection cache so ensure_connected actually checks
@@ -3748,7 +3902,7 @@ async def optimized_pogo_update_task():
 
 @dataclass
 class MapWorldConfig:
-    download_url: str = "https://protomines.ddns.net/apk/MapWorld-release.zip"
+    download_path: str = VPS_MAPWORLD_PATH  # on the server chosen by the VPS selection
     apk_dir: Path = BASE_DIR / "data" / "apks"
     apk_base_name: str = "mapworld"
     package_name: str = "com.github.furtif.furtifformaps"  # Adjust to actual MapWorld package
@@ -3925,39 +4079,45 @@ class MapWorldUpdater:
             log(f"Error creating backup: {e}", None, "ERROR")
             return None
 
+    @staticmethod
+    def _response_metadata(response: httpx.Response) -> Dict:
+        """File metadata from the response headers, with the server it came from"""
+        return {
+            "server": response.url.host,
+            "last_modified": response.headers.get("last-modified", ""),
+            "content_length": response.headers.get("content-length", ""),
+            "etag": response.headers.get("etag", "").strip('"')
+        }
+
     async def get_remote_metadata(self) -> Dict:
         """Cached metadata retrieval with exponential backoff"""
         now = datetime.datetime.now().timestamp()
         cache_valid_until = self._cache_timestamp + (self.config.cache_ttl_minutes * 60)
         
         # Return cached data if still valid
-        if self._metadata_cache and now < cache_valid_until:
+        if (self._metadata_cache and now < cache_valid_until
+                and self._metadata_cache.get("server") == get_active_vps()):
             log("Using cached metadata", None, "DEBUG")
             return self._metadata_cache
         
         for attempt in range(self.config.max_retries):
             try:
-                async with httpx.AsyncClient() as client:
-                    response = await client.head(
-                        self.config.download_url, 
-                        timeout=self.config.metadata_timeout
-                    )
-                    
-                    if response.status_code == 200:
-                        metadata = {
-                            "last_modified": response.headers.get("last-modified", ""),
-                            "content_length": response.headers.get("content-length", ""),
-                            "etag": response.headers.get("etag", "")
-                        }
-                        
-                        # Cache successful result
-                        self._metadata_cache = metadata
-                        self._cache_timestamp = now
-                        log("Successfully retrieved and cached metadata", None, "INFO")
-                        return metadata
-                    else:
-                        log(f"HTTP {response.status_code} when fetching metadata", None, "WARNING")
-                        
+                response = await vps_request(
+                    "HEAD", self.config.download_path, expect="file",
+                    timeout=self.config.metadata_timeout
+                )
+
+                if response.status_code == 200:
+                    metadata = self._response_metadata(response)
+
+                    # Cache successful result
+                    self._metadata_cache = metadata
+                    self._cache_timestamp = now
+                    log(f"Successfully retrieved and cached metadata from {metadata['server']}", None, "INFO")
+                    return metadata
+                else:
+                    log(f"HTTP {response.status_code} when fetching metadata", None, "WARNING")
+
             except httpx.TimeoutException:
                 log(f"Timeout on attempt {attempt + 1}/{self.config.max_retries}", None, "WARNING")
             except httpx.RequestError as e:
@@ -4006,14 +4166,19 @@ class MapWorldUpdater:
             if not remote_meta:
                 return False, "Could not retrieve remote metadata"
 
-            # ETag-based comparison: compare stored remote ETag vs current remote ETag
+            # ETag-based comparison: compare stored remote ETag vs current remote ETag.
+            # Main and Rescue give different ETags to the same file, so each server
+            # is only compared with its own ETag.
             if remote_meta.get("etag"):
-                remote_etag = remote_meta["etag"].strip('"')
-                stored_etag = self._load_stored_etag()
+                remote_etag = remote_meta["etag"]
+                state = self._load_download_state()
+                stored_etag = state.get("etags", {}).get(remote_meta["server"])
                 if stored_etag and stored_etag == remote_etag:
                     return False, "No updates available (ETag unchanged)"
                 if stored_etag:
                     return True, f"ETag mismatch: stored={stored_etag}, remote={remote_etag}"
+                if state.get("etags"):
+                    return self._compare_with_other_server(state, remote_meta, current_apk)
 
             # Fallback to timestamp and size comparison
             remote_modified_str = remote_meta.get("last_modified")
@@ -4038,22 +4203,86 @@ class MapWorldUpdater:
             log(f"Error checking for updates: {e}", None, "ERROR")
             return False, f"Error during update check: {str(e)}"
 
-    def _load_stored_etag(self) -> str:
-        """Loads the remote ETag stored after the last successful download"""
+    def _compare_with_other_server(self, state: Dict, remote_meta: Dict, current_apk: Path) -> Tuple[bool, str]:
+        """
+        Update check after a server change: the last download came from the other
+        server, so there is no ETag to compare. Avoids downloading the same build
+        again, or an older one if this server is not synchronized yet.
+        """
+        server = remote_meta["server"]
+        remote_modified = self._parse_last_modified(remote_meta.get("last_modified"))
+        stored_modified = self._parse_last_modified(state.get("last_modified"))
+        same_size = bool(state.get("content_length")) and state["content_length"] == remote_meta.get("content_length")
+
+        # Same size and copied to both servers within a day: same build
+        if same_size and (not remote_modified or not stored_modified
+                          or abs(remote_modified - stored_modified) < 86400):
+            state["etags"][server] = remote_meta["etag"]
+            self._save_download_state(state)
+            return False, f"No updates available (same build on {server})"
+
+        if remote_modified is None:
+            return True, f"Different file on {server}"
+        # ETag files written by older versions have no date: use the one of the local APK
+        if remote_modified > (stored_modified or current_apk.stat().st_mtime):
+            return True, f"Newer file on {server}: {datetime.datetime.fromtimestamp(remote_modified)}"
+        return False, f"No updates available (file on {server} is not newer)"
+
+    def _load_download_state(self) -> Dict:
+        """
+        Loads what is known about the last successful download:
+        {"etags": {server: etag}, "last_modified": ..., "content_length": ...}
+        """
         try:
             if self.config.etag_file.exists():
-                return self.config.etag_file.read_text().strip()
-        except Exception:
-            pass
-        return ""
+                content = self.config.etag_file.read_text().strip()
+                if content.startswith("{"):
+                    return json.loads(content)
+                if content:
+                    # Older versions stored only the ETag, always from the Main server
+                    return {"etags": {VPS_SERVERS["main"]["host"]: content}}
+        except Exception as e:
+            log(f"Could not read ETag: {e}", None, "WARNING")
+        return {}
 
-    def _save_stored_etag(self, etag: str):
-        """Saves the remote ETag after a successful download"""
+    def _save_download_state(self, state: Dict):
+        """Saves the state of the last successful download"""
         try:
             self.config.etag_file.parent.mkdir(parents=True, exist_ok=True)
-            self.config.etag_file.write_text(etag)
+            self.config.etag_file.write_text(json.dumps(state))
         except Exception as e:
             log(f"Could not save ETag: {e}", None, "WARNING")
+
+    async def _download_file(self, temp_path: Path, progress_callback=None) -> Tuple[int, Dict]:
+        """Downloads the MapWorld file to temp_path. Returns (bytes, metadata)"""
+        async def operation(base_url: str) -> Tuple[int, Dict]:
+            async with httpx.AsyncClient() as client:
+                async with client.stream(
+                    "GET",
+                    base_url + self.config.download_path,
+                    timeout=httpx.Timeout(self.config.download_timeout, connect=VPS_CONNECT_TIMEOUT)
+                ) as response:
+                    _ensure_vps_response(response, "file")
+                    response.raise_for_status()
+
+                    total_size = int(response.headers.get("content-length", 0))
+                    downloaded = 0
+
+                    with open(temp_path, "wb") as f:
+                        async for chunk in response.aiter_bytes(chunk_size=8192):
+                            f.write(chunk)
+                            downloaded += len(chunk)
+
+                            if progress_callback and total_size > 0:
+                                progress = (downloaded / total_size) * 100
+                                await progress_callback(progress)
+
+                    # APK and ZIP are both ZIP files: anything else is not MapWorld
+                    if not zipfile.is_zipfile(temp_path):
+                        raise VPSUnavailable("downloaded file is not a valid ZIP/APK")
+                    return downloaded, self._response_metadata(response)
+
+        return await vps_call(operation)
 
     async def download_mapworld(self, progress_callback=None, force_version: str = None) -> Tuple[bool, Optional[Path]]:
         """Async download with improved version detection"""
@@ -4070,45 +4299,32 @@ class MapWorldUpdater:
             # Try to extract version from URL or response headers first
             download_version = force_version
             
-            async with httpx.AsyncClient() as client:
-                # First, get headers to check for version hints
-                if not download_version:
-                    try:
-                        head_response = await client.head(self.config.download_url)
-                        content_disposition = head_response.headers.get('content-disposition', '')
-                        if 'filename=' in content_disposition:
-                            suggested_filename = content_disposition.split('filename=')[1].strip('"\'')
-                            log(f"Server suggested filename: {suggested_filename}", None, "DEBUG")
-                            
-                            # Try to extract version from suggested filename
-                            version_match = re.search(r'(\d+\.\d+(?:\.\d+)?)', suggested_filename)
-                            if version_match and self._is_valid_version(version_match.group(1)):
-                                download_version = version_match.group(1)
-                                log(f"Found version in server filename: {download_version}", None, "INFO")
-                    except Exception as e:
-                        log(f"Could not get version from headers: {e}", None, "DEBUG")
-                
-                # Download the file
-                download_etag = None
-                async with client.stream(
-                    "GET",
-                    self.config.download_url,
-                    timeout=self.config.download_timeout
-                ) as response:
-                    response.raise_for_status()
-                    download_etag = response.headers.get("etag", "").strip('"') or None
-
-                    total_size = int(response.headers.get("content-length", 0))
-                    downloaded = 0
-
-                    with open(temp_path, "wb") as f:
-                        async for chunk in response.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
-                            downloaded += len(chunk)
-
-                            if progress_callback and total_size > 0:
-                                progress = (downloaded / total_size) * 100
-                                await progress_callback(progress)
+            # First, get headers to check for version hints
+            if not download_version:
+                try:
+                    head_response = await vps_request(
+                        "HEAD", self.config.download_path, expect="file", timeout=5
+                    )
+                    content_disposition = head_response.headers.get('content-disposition', '')
+                    if 'filename=' in content_disposition:
+                        suggested_filename = content_disposition.split('filename=')[1].strip('"\'')
+                        log(f"Server suggested filename: {suggested_filename}", None, "DEBUG")
+                        
+                        # Try to extract version from suggested filename
+                        version_match = re.search(r'(\d+\.\d+(?:\.\d+)?)', suggested_filename)
+                        if version_match and self._is_valid_version(version_match.group(1)):
+                            download_version = version_match.group(1)
+                            log(f"Found version in server filename: {download_version}", None, "INFO")
+                except Exception as e:
+                    log(f"Could not get version from headers: {e}", None, "DEBUG")
+            
+            # Download the file
+            downloaded, metadata = await self._download_file(temp_path, progress_callback)
+            download_state = {
+                "etags": {metadata["server"]: metadata["etag"]} if metadata["etag"] else {},
+                "last_modified": metadata["last_modified"],
+                "content_length": metadata["content_length"]
+            }
 
             # Check if downloaded file is a ZIP containing an APK (e.g. MapWorld-release.zip)
             if zipfile.is_zipfile(temp_path):
@@ -4121,9 +4337,10 @@ class MapWorldUpdater:
                             extracted_apk_path = self.config.apk_dir / f"{self.config.apk_base_name}_temp_extracted.apk"
                             with zf.open(apk_name) as src, open(extracted_apk_path, 'wb') as dst:
                                 shutil.copyfileobj(src, dst)
-                            temp_path.unlink()
-                            extracted_apk_path.replace(temp_path)
-                            log(f"Successfully extracted APK from ZIP ({temp_path.stat().st_size} bytes)", None, "INFO")
+                    # Only once the ZIP is closed: Windows refuses to replace an open file
+                    if apk_files:
+                        extracted_apk_path.replace(temp_path)
+                        log(f"Successfully extracted APK from ZIP ({temp_path.stat().st_size} bytes)", None, "INFO")
                 except zipfile.BadZipFile:
                     log("Downloaded file appears corrupt, continuing with raw file", None, "WARNING")
 
@@ -4151,7 +4368,7 @@ class MapWorldUpdater:
             # If we still don't have a valid version, ask user or use current date
             if not self._is_valid_version(version_name):
                 # Check if there's a pattern in the download URL
-                url_version = re.search(r'(\d+\.\d+(?:\.\d+)?)', self.config.download_url)
+                url_version = re.search(r'(\d+\.\d+(?:\.\d+)?)', self.config.download_path)
                 if url_version and self._is_valid_version(url_version.group(1)):
                     version_name = url_version.group(1)
                     log(f"Found version in download URL: {version_name}", None, "INFO")
@@ -4180,8 +4397,8 @@ class MapWorldUpdater:
                     temp_path.unlink()
                     if backup_path and backup_path.exists():
                         backup_path.unlink()
-                    if download_etag:
-                        self._save_stored_etag(download_etag)
+                    if metadata["etag"]:
+                        self._save_download_state(download_state)
                     return True, final_path
                 else:
                     log(f"Same version but different size, updating file", None, "INFO")
@@ -4200,8 +4417,8 @@ class MapWorldUpdater:
                 backup_path.unlink()
                 log("Removed backup file after successful download", None, "DEBUG")
             
-            if download_etag:
-                self._save_stored_etag(download_etag)
+            if metadata["etag"]:
+                self._save_download_state(download_state)
             await self._notify_update_downloaded("MapWorld", version_name)
             return True, final_path
             
@@ -4474,6 +4691,8 @@ class MapWorldUpdater:
         """Async notification wrapper"""
         await notify_update_installed(device_name, device_ip, app_name, version)
 
+MAPWORLD_RETRY_DELAY = 300  # seconds before trying a failed MapWorld download again
+
 # Optimized Update Task
 async def mapworld_update_task():
     """Robust Auto-Update Task with version management and better error handling"""
@@ -4507,6 +4726,7 @@ async def mapworld_update_task():
                 download_success, apk_path = await updater.download_mapworld(log_progress)
                 if not download_success:
                     log("Download failed, skipping installation", None, "ERROR")
+                    await asyncio.sleep(MAPWORLD_RETRY_DELAY)  # never retry in a tight loop
                     continue
                 
                 # Log new version info
@@ -5000,6 +5220,74 @@ def list_mapworld_versions() -> None:
 PIF_MODULE_DIR = BASE_DIR / "data" / "modules" / "playintegrityfork"
 PIF_GITHUB_API = "https://api.github.com/repos/osm0sis/PlayIntegrityFork/releases?per_page=10"
 
+# Magisk ids used by the PlayIntegrity modules. Fix and Fork both install as
+# "playintegrityfix", so the folder does not tell which one is installed: the
+# name in module.prop does.
+PIF_MODULE_IDS = ("playintegrityfix", "playintegrityfork")
+
+def parse_module_prop(text: str) -> Dict[str, str]:
+    """Parses a Magisk module.prop (key=value lines)."""
+    prop = {}
+    for line in (text or "").splitlines():
+        key, separator, value = line.strip().partition("=")
+        if separator and key and not key.startswith("#"):
+            prop[key.strip()] = value.strip()
+    return prop
+
+def read_module_zip_prop(module_path) -> Dict[str, str]:
+    """Reads module.prop from a module ZIP, empty dict if it is not a usable Magisk module."""
+    try:
+        with zipfile.ZipFile(module_path, 'r') as zf:
+            prop = parse_module_prop(zf.read("module.prop").decode("utf-8", errors="ignore"))
+    except (OSError, KeyError, zipfile.BadZipFile) as e:
+        log(f"Cannot read module.prop from {module_path}: {e}", None, "ERROR")
+        return {}
+    # The id ends up in shell commands: only accept what Magisk itself allows
+    if not prop.get("version") or not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9._-]+', prop.get("id", "")):
+        log(f"Invalid module.prop in {module_path}", None, "ERROR")
+        return {}
+    return prop
+
+def module_kind(prop: Dict[str, str]) -> str:
+    """"Fork" (osm0sis) or "Fix" (chiteroman, KOWX712...), from the module name."""
+    return "Fork" if "fork" in prop.get("name", "").lower() else "Fix"
+
+def module_version_text(prop: Dict[str, str]) -> str:
+    """Module version without the leading "v"."""
+    return re.sub(r'^v(?=\d)', '', prop.get("version", ""))
+
+def is_same_module(prop_a: Dict[str, str], prop_b: Dict[str, str]) -> bool:
+    """
+    True when both module.prop belong to the same project: same kind and, when
+    both have an update URL, same GitHub owner.
+    """
+    if module_kind(prop_a) != module_kind(prop_b):
+        return False
+    owners = []
+    for prop in (prop_a, prop_b):
+        match = re.search(r'(?:/gh|githubusercontent\.com|github\.com)/([^/]+)/', prop.get("updateJson", ""))
+        owners.append(match.group(1).lower() if match else None)
+    return None in owners or owners[0] == owners[1]
+
+def module_needs_update(installed: str, latest: str, releases: list) -> bool:
+    """
+    Compares the installed version with the latest one of the same project.
+    releases is sorted by date: version numbers alone are not reliable, e.g.
+    KOWX712 went from v19.2 back to v4.3.
+    """
+    if installed in (latest, releases[0]["version"]):
+        return False
+    if any(release["version"] == installed for release in releases):
+        return True
+    return parse_version(installed) < parse_version(latest)
+
+def group_module_releases(versions: list) -> Dict[str, list]:
+    """Releases of each source repository, newest first."""
+    groups = {}
+    for version in versions:
+        groups.setdefault(version["source_repo"], []).append(version)
+    return groups
+
 # GitHub API cache for module versions
 github_api_cache = {}
 GITHUB_CACHE_TTL = 3600  # 1 hour cache
@@ -5010,10 +5298,14 @@ def clear_github_api_cache():
     github_api_cache.clear()
     log("GitHub API cache cleared", None, "CONFIG")
 
-async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
-    """Fetches available versions from a specific GitHub repo"""
+async def fetch_repo_versions(repo: str, source_name: str, max_retries: int = 3, errors: list = None):
+    """
+    Fetches available versions from a specific GitHub repo.
+    Use max_retries=1 when a user is waiting for the answer. The reason of a
+    failed request is added to errors, to tell it from a repo without releases.
+    """
+    errors = errors if errors is not None else []
     api_url = f"https://api.github.com/repos/{repo}/releases?per_page=10"
-    max_retries = 3
     timeout_values = [10, 15, 20]
     
     for attempt in range(max_retries):
@@ -5058,12 +5350,14 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
                             if not isinstance(assets, list):
                                 continue
                                 
-                            zip_asset = next(
+                            # Newest ZIP: a release can get a fixed build later (e.g. v4.7 and v4.7-1)
+                            zip_asset = max(
                                 (asset for asset in assets
-                                 if isinstance(asset, dict) and 
+                                 if isinstance(asset, dict) and
                                  asset.get("name", "").endswith(".zip") and
                                  asset.get("browser_download_url")),
-                                None
+                                key=lambda asset: asset.get("created_at") or "",
+                                default=None
                             )
                             
                             if zip_asset:
@@ -5071,9 +5365,10 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
                                     "version": version,
                                     "tag_name": tag_name,
                                     "published_at": published_at,
+                                    "release_url": f"https://github.com/{repo}/releases/tag/{quote(tag_name)}",
                                     "download_url": zip_asset.get("browser_download_url"),
                                     "filename": zip_asset.get("name"),
-                                    "module_type": module_type,
+                                    "module_type": "fork" if "fork" in zip_asset["name"].lower() else "fix",
                                     "source_name": source_name,
                                     "source_repo": repo
                                 })
@@ -5087,12 +5382,14 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
                         
                 elif response.status_code == 403:
                     log(f"GitHub API rate limit exceeded for {source_name}", None, "API")
+                    errors.append("GitHub API rate limit exceeded, try again later")
                     if attempt < max_retries - 1:
                         await asyncio.sleep(300)
                         continue
                         
                 elif response.status_code == 404:
                     log(f"GitHub repository not found: {repo}", None, "ERROR")
+                    errors.append("Repository not found")
                     return []
                     
                 else:
@@ -5110,11 +5407,30 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
             await asyncio.sleep(wait_time)
     
     log(f"Failed to fetch versions from {source_name} after {max_retries} attempts", None, "ERROR")
+    if not errors:
+        errors.append("GitHub could not be reached")
     return []
 
-async def fetch_available_module_versions(module_type="fork"):
-    """Fetches available PlayIntegrityFork versions from all configured GitHub sources with caching"""
-    cache_key = "module_versions_fork"
+async def get_source_releases(repo: str, source_name: str) -> tuple:
+    """Returns (releases, error) of one source for the Settings page, using the cache when possible"""
+    now = time.time()
+    for key in ("module_versions", f"releases:{repo}"):
+        cached, timestamp = github_api_cache.get(key, ([], 0))
+        releases = [v for v in cached if v["source_repo"] == repo]
+        if releases and now - timestamp < GITHUB_CACHE_TTL:
+            return releases, None
+    
+    errors = []
+    releases = await fetch_repo_versions(repo, source_name, max_retries=1, errors=errors)
+    if errors:
+        return [], errors[0]
+    releases.sort(key=lambda x: x["published_at"] or "", reverse=True)
+    github_api_cache[f"releases:{repo}"] = (releases, now)
+    return releases, None
+
+async def fetch_available_module_versions():
+    """Fetches available PlayIntegrity modules from all enabled GitHub sources with caching, newest first"""
+    cache_key = "module_versions"
     current_time = time.time()
     
     # Check cache first
@@ -5143,7 +5459,7 @@ async def fetch_available_module_versions(module_type="fork"):
         repo = source.get("repo", "")
         name = source.get("name", repo)
         if repo:
-            tasks.append(fetch_repo_versions(repo, name, module_type))
+            tasks.append(fetch_repo_versions(repo, name))
     
     if tasks:
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -5153,9 +5469,10 @@ async def fetch_available_module_versions(module_type="fork"):
             elif isinstance(result, Exception):
                 log(f"Error fetching from source: {result}", None, "ERROR")
     
-    # Sort all versions by version number (newest first)
+    # Sort all versions by release date (newest first): version numbers of
+    # different projects cannot be compared
     if all_versions:
-        all_versions.sort(key=lambda x: parse_version(x["version"]), reverse=True)
+        all_versions.sort(key=lambda x: x["published_at"] or "", reverse=True)
         log(f"Total versions from all sources: {len(all_versions)}", None, "VERSION")
         # Cache the successful result
         github_api_cache[cache_key] = (all_versions, current_time)
@@ -5167,25 +5484,26 @@ async def fetch_available_module_versions(module_type="fork"):
 async def fetch_available_pif_versions():
     """
     Compatibility function to maintain backward compatibility with existing code.
-    Simply calls fetch_available_module_versions with 'fork' as the module type.
+    Simply calls fetch_available_module_versions.
     """
-    return await fetch_available_module_versions("fork")
+    return await fetch_available_module_versions()
 
 async def download_module_version(version_info):
-    """Downloads a PlayIntegrityFork version and saves it with the original filename"""
+    """Downloads a PlayIntegrity module and saves it with the original filename, in a folder per source"""
     try:
         version = version_info["version"]
         download_url = version_info["download_url"]
         filename = version_info["filename"]
         
-        module_dir = PIF_MODULE_DIR
+        module_dir = PIF_MODULE_DIR / version_info["source_repo"].replace("/", "_")
+        module_dir.mkdir(parents=True, exist_ok=True)
         module_path = module_dir / filename
         
         if module_path.exists():
-            log(f"FORK version {version} already downloaded", None, "UPDATE")
+            log(f"Module version {version} already downloaded", None, "UPDATE")
             return module_path
         
-        log(f"Downloading FORK version {version}", None, "UPDATE")
+        log(f"Downloading module version {version}", None, "UPDATE")
         async with httpx.AsyncClient(follow_redirects=True) as client:
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
@@ -5228,35 +5546,39 @@ async def download_module_version(version_info):
                 log("Downloaded file is not a valid ZIP", None, "ERROR")
                 module_path.unlink()
                 return None
+
+            if not read_module_zip_prop(module_path):
+                log("Downloaded file is not a Magisk module", None, "ERROR")
+                module_path.unlink()
+                return None
         
-        log(f"Downloaded FORK version {version}", None, "UPDATE")
+        log(f"Downloaded module version {version}", None, "UPDATE")
         return module_path
         
     except Exception as e:
-        log(f"Error downloading FORK version {version}: {str(e)}", None, "ERROR")
+        log(f"Error downloading module version {version}: {str(e)}", None, "ERROR")
         traceback.print_exc()
         return None
 
 async def get_all_module_versions_for_ui():
-    """Returns PlayIntegrityFork versions for UI display"""
-    fork_versions = await fetch_available_module_versions("fork")
-    
-    for version in fork_versions:
-        version["name"] = f"PlayIntegrityFork {version['version']}"
-    
+    """Returns the releases of all enabled sources for UI display, newest first"""
+    versions = await fetch_available_module_versions()
+
+    for version in versions:
+        version["name"] = f"PlayIntegrity{version['module_type'].capitalize()} {version['version']}"
+
     return {
-        "all": fork_versions,
-        "fork": fork_versions,
-        "preferred": "fork"
+        "all": versions,
+        "fork": [v for v in versions if v["module_type"] == "fork"],
+        "fix": [v for v in versions if v["module_type"] == "fix"],
+        "preferred": "all"
     }
 
 async def get_pif_versions_for_ui():
     """
-    Returns PlayIntegrityFork versions for UI.
+    Returns the available PlayIntegrity modules for UI, newest first.
     """
-    versions = await fetch_available_module_versions("fork")
-    versions.sort(key=lambda x: parse_version(x["version"]), reverse=True)
-    return versions
+    return await fetch_available_module_versions()
 
 async def fetch_pif_version(version_info):
     """Compatibility wrapper for download_module_version"""
@@ -5264,17 +5586,23 @@ async def fetch_pif_version(version_info):
 
 async def install_pif_module(device_ip: str, pif_module_path=None):
     """Compatibility wrapper for install_module_with_progress"""
-    return await install_module_with_progress(device_ip, pif_module_path, "fork")
+    return await install_module_with_progress(device_ip, pif_module_path)
 
 # Optimized Module Update Task
-def _scan_devices_for_module_update(config: dict, new_version: str) -> list:
+def _scan_devices_for_module_update(config: dict, targets: list) -> list:
     """
     Blocking, serial scan of all configured devices to find which ones need
-    a PlayIntegrityFork module update. Involves multiple ADB/subprocess calls
+    a PlayIntegrity module update. Involves multiple ADB/subprocess calls
     per device (connection check + up to 4 version lookups), so this must
     always be called via run_in_executor from async code - never inline on
     the event loop, or it will stall the entire server (including startup)
     for the duration of the whole scan.
+
+    targets: latest module of each enabled source, {"path", "prop", "releases"}.
+    A device is only updated with the module it already has (Fix or Fork):
+    replacing one with the other is left to the user, from the Status page.
+
+    Returns: list of (device_id, target)
     """
     devices_to_update = []
 
@@ -5287,105 +5615,88 @@ def _scan_devices_for_module_update(config: dict, new_version: str) -> list:
             continue
 
         version_info = version_manager.get_version_info(device_id, force_refresh=False)
-
-        if not version_info:
-            log("No version information available", device_id, "VERSION")
-            continue
-
-        installed_module = version_info.get("module_version", "N/A").strip()
+        installed_prop = (version_info or {}).get("module_prop")
 
         # Skip devices without any module installed
-        if installed_module == "N/A":
+        if not installed_prop:
             log("No PlayIntegrity module found, skipping", device_id, "UPDATE")
             continue
 
-        module_is_fork = "Fork" in installed_module
-
-        # Skip devices with Fix module - only update Fork devices
-        if not module_is_fork:
-            log("Has Fix module, skipping (only Fork devices are updated)", device_id, "UPDATE")
+        target = next((t for t in targets if is_same_module(installed_prop, t["prop"])), None)
+        if not target:
+            log(f"Installed module ({version_info['module_version']}) does not come from an enabled source, "
+                f"skipping - install it once from the Status page to switch", device_id, "UPDATE")
             continue
 
-        # Extract and compare versions
-        version_match = re.search(r'Fork\s+v?(\d+(?:\.\d+)?.*|v?\d+)', installed_module)
-
-        if version_match:
-            current_version = version_match.group(1)
-            try:
-                current_tuple = parse_version(current_version)
-                new_tuple = parse_version(new_version)
-
-                if current_tuple < new_tuple:
-                    log(f"Update needed: {current_version} -> {new_version}", device_id, "UPDATE")
-                    devices_to_update.append(device_id)
-            except (ValueError, AttributeError):
-                devices_to_update.append(device_id)
-        else:
-            devices_to_update.append(device_id)
+        installed = module_version_text(installed_prop)
+        latest = module_version_text(target["prop"])
+        if module_needs_update(installed, latest, target["releases"]):
+            log(f"Update needed: {installed} -> {latest}", device_id, "UPDATE")
+            devices_to_update.append((device_id, target))
 
     return devices_to_update
 
 
 async def optimized_module_update_task():
-    """Checks and installs PlayIntegrityFork updates with reduced version queries"""
+    """Checks and installs PlayIntegrity module updates from the enabled sources"""
     while True:
         try:
             config = load_config()
-            
-            log("Checking for PlayIntegrityFork updates...", None, "UPDATE")
 
-            versions = await fetch_available_module_versions("fork")
-            if not versions:
-                log("No valid FORK versions available, skipping check", None, "UPDATE")
-                await asyncio.sleep(3 * 3600)
-                continue
-                
-            latest_version = versions[0]
-            new_version = latest_version["version"]
+            log("Checking for PlayIntegrity module updates...", None, "UPDATE")
 
-            log(f"Latest FORK version available: {new_version}", None, "VERSION")
-                
-            module_path = await download_module_version(latest_version)
-            if not module_path:
-                log("Failed to download module, skipping update", None, "ERROR")
+            versions = await fetch_available_module_versions()
+
+            # Latest module of each enabled source
+            targets = []
+            for repo, releases in group_module_releases(versions).items():
+                log(f"Latest module version from {repo}: {releases[0]['version']}", None, "VERSION")
+                module_path = await download_module_version(releases[0])
+                if module_path:
+                    targets.append({
+                        "path": module_path,
+                        "prop": read_module_zip_prop(module_path),
+                        "releases": releases
+                    })
+
+            if not targets:
+                log("No module available from the enabled sources, skipping check", None, "UPDATE")
                 await asyncio.sleep(3 * 3600)
                 continue
 
             if not config.get("pif_auto_update_enabled", True):
-                log("FORK auto-update disabled, module downloaded but not installed", None, "UPDATE")
+                log("Module auto-update disabled, module downloaded but not installed", None, "UPDATE")
                 await asyncio.sleep(3 * 3600)
                 continue
 
             # Find devices needing update
             # Runs in a worker thread - see _scan_devices_for_module_update()
             # docstring for why this must never run directly on the event loop.
-            config_device_ips = {dev["ip"] for dev in config.get("devices", [])}
             loop = asyncio.get_event_loop()
             devices_to_update = await loop.run_in_executor(
-                None, _scan_devices_for_module_update, config, new_version
+                None, _scan_devices_for_module_update, config, targets
             )
 
             update_count = len(devices_to_update)
             if update_count > 0:
-                log(f"Installing FORK {new_version} on {update_count} devices", None, "UPDATE")
-                
-                for device_id in devices_to_update:
+                log(f"Installing module update on {update_count} devices", None, "UPDATE")
+
+                for device_id, target in devices_to_update:
                     try:
-                        log(f"Updating to FORK {new_version}", device_id, "UPDATE")
-                        await install_module_with_progress(device_id, module_path, "fork")
-                        
+                        await install_module_with_progress(device_id, target["path"])
+
                         # Mark device for version refresh
                         version_manager.mark_for_refresh(device_id)
 
                     except Exception as e:
                         log(f"Error installing module: {str(e)}", device_id, "ERROR")
-                
-                log("FORK update complete", None, "UPDATE")
-                
+
+                log("Module update complete", None, "UPDATE")
+
                 status_data = await get_status_data()
                 await ws_manager.broadcast(status_data)
             else:
-                log("All devices already have latest version, no updates needed", None, "UPDATE")
+                log("No module updates needed", None, "UPDATE")
 
         except Exception as e:
             log(f"Module Auto-Update Error: {str(e)}", None, "ERROR")
@@ -5394,186 +5705,155 @@ async def optimized_module_update_task():
 
         await asyncio.sleep(3 * 3600)
 
-async def install_module_with_progress(device_ip: str, module_path=None, module_type="fork"):
+async def install_module_with_progress(device_ip: str, module_path=None):
     """Installs a PIF module and sends a Discord notification if it fails."""
-    success = await _install_module_with_progress_impl(device_ip, module_path, module_type)
+    module_prop = read_module_zip_prop(module_path) if module_path else {}
+    success = await _install_module_with_progress_impl(device_ip, module_path, module_prop)
     if not success:
         await notify_update_failed(_device_name(device_ip), format_device_id(device_ip),
-                                   f"PlayIntegrity{module_type.capitalize()}",
+                                   f"PlayIntegrity{module_kind(module_prop)}",
                                    "module installation failed, see logs")
     return success
 
-async def _install_module_with_progress_impl(device_ip: str, module_path=None, module_type="fork"):
-    """Installs PlayIntegrityFork module with progress updates for the UI"""
+async def _install_module_with_progress_impl(device_ip: str, module_path, module_prop: Dict[str, str]):
+    """Installs a PlayIntegrity module (Fix or Fork) with progress updates for the UI"""
     global update_in_progress, current_progress
-    
-    def cleanup_installation():
-        """Helper function to clean up installation state"""
-        global update_in_progress, current_progress
-        update_in_progress = False
-        current_progress = 0
-        clear_device_update_status(device_ip)
-    
+
+    kind = module_kind(module_prop)
+    label = f"PlayIntegrity{kind}"
+    device_id = format_device_id(device_ip)
+    backup_dir = "/data/adb/rotomina_pif_backup"
+    backup_source = None  # module folder moved to backup_dir, to restore on failure
+
+    async def adb(*args):
+        """Runs an ADB command in a worker thread"""
+        return await asyncio.get_event_loop().run_in_executor(
+            None, adb_pool.execute_command, device_id, ["adb", *args]
+        )
+
+    async def su(command: str):
+        """Runs a root shell command on the device"""
+        return await adb("shell", f"su -c '{command}'")
+
+    def output_of(result) -> str:
+        return f"{result.stderr or ''}\n{result.stdout or ''}".strip()[-500:]
+
+    def is_expected(result) -> bool:
+        """True when the output is the module.prop of the module being installed"""
+        found = parse_module_prop(result.stdout)
+        return result.returncode == 0 and all(
+            found.get(key) == module_prop.get(key) for key in ("id", "version", "versionCode")
+        )
+
     try:
         # Mark device as in update
-        mark_device_in_update(device_ip, f"pif-{module_type}")
+        mark_device_in_update(device_ip, f"pif-{kind.lower()}")
 
         # Broadcast immediately so UI shows spinner
         status_data = await get_status_data()
         await ws_manager.broadcast(status_data)
 
-        device_id = format_device_id(device_ip)
-        log(f"Starting {module_type.upper()} module installation", device_ip, "UPDATE")
-        
         update_progress(5)
-        
+
         # Verify this device is in the config
         config = load_config()
         device_in_config = any(dev["ip"] == device_id for dev in config.get("devices", []))
         if not device_in_config:
             log("Not found in config, aborting module installation", device_id, "ERROR")
-            cleanup_installation()
             return False
-        
+
+        if not module_prop:
+            log(f"Not a valid module file: {module_path}", device_id, "ERROR")
+            return False
+
+        version = module_version_text(module_prop)
+        module_id = module_prop["id"]
+        module_dir = f"/data/adb/modules/{module_id}"
+        log(f"Starting {label} {version} installation", device_id, "UPDATE")
         update_progress(10)
-        
-        if not adb_pool.ensure_connected(device_id):
+
+        loop = asyncio.get_event_loop()
+        if not await loop.run_in_executor(None, adb_pool.ensure_connected, device_id):
             log("Cannot connect for module installation", device_id, "ERROR")
-            cleanup_installation()
             return False
-        
-        if module_path is None or not Path(module_path).exists():
-            log(f"Module file not found at {module_path}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        version = "unknown"
-        filename = Path(module_path).name
-        version_match = re.search(r'v?(\d+\.\d+)', filename)
-        if version_match:
-            version = version_match.group(1)
-        
-        device_details = get_device_details(device_ip)
+
+        device_details = await loop.run_in_executor(None, get_device_details, device_id)
         device_name = device_details.get("display_name", device_ip.split(":")[0])
 
         update_progress(15)
-        
-        # Remove existing modules (no reboot needed)
-        log("Removing existing modules", device_id, "UPDATE")
-        adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'rm -rf /data/adb/modules/playintegrityfix'"]
-        )
-        adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'rm -rf /data/adb/modules/playintegrityfork'"]
-        )
-        
-        update_progress(25)
-        log(f"Pushing {module_type.upper()} module", device_id, "UPDATE")
-        
-        push_result = adb_pool.execute_command(
-            device_id,
-            ["adb", "push", str(module_path), "/data/local/tmp/pif.zip"]
-        )
-        
-        if push_result.returncode != 0:
-            log(f"Failed to push module: {push_result.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        update_progress(40)
-        log(f"Installing {module_type.upper()} module", device_id, "UPDATE")
-        
-        # First check if Magisk is installed and available
-        magisk_check = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'magisk -v'"]
-        )
-        
-        if magisk_check.returncode != 0 or "not found" in magisk_check.stderr:
-            log(f"Magisk not available: {magisk_check.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        # Now install the module
-        install_result = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'magisk --install-module /data/local/tmp/pif.zip'"]
-        )
-        
-        if install_result.returncode != 0:
-            log(f"Module installation failed: {install_result.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        update_progress(60)
-        
-        # Verify module was installed
-        module_dir = "/data/adb/modules/playintegrityfork"
-        verify_result = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", f"su -c 'ls -la {module_dir}'"]
-        )
-        
-        if verify_result.returncode != 0 or "No such file" in verify_result.stderr:
-            log(f"Module directory not found after installation: {verify_result.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        # Clean up
-        adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "rm /data/local/tmp/pif.zip"]
-        )
-        
-        update_progress(70)
-        log(f"Rebooting to apply {module_type.upper()} module", device_id, "UPDATE")
-        await notify_device_reboot(device_name, device_id, f"applying {module_type.upper()} module {version}")
-        
-        adb_pool.execute_command(device_id, ["adb", "reboot"])
 
-        # Wait for device to come back online after reboot
-        log("Waiting for device to come back online after reboot", device_id, "UPDATE")
-        device_back_online = False
-        for i in range(30):  # 5 minutes timeout
-            await asyncio.sleep(10)
-            update_progress(70 + (i * 0.8))  # Progress from 70 to 94
-            try:
-                if adb_pool.ensure_connected(device_id):
-                    log("Back online after reboot", device_id, "UPDATE")
-                    device_back_online = True
-                    break
-            except Exception as e:
-                log(f"Error checking connectivity: {str(e)}", device_id, "ERROR")
-                continue
-                
-        if not device_back_online:
+        # First check if Magisk is installed and available
+        magisk_check = await su("magisk -v")
+        if magisk_check.returncode != 0 or "not found" in output_of(magisk_check):
+            log(f"Magisk not available: {output_of(magisk_check)}", device_id, "ERROR")
+            return False
+
+        update_progress(25)
+        log(f"Pushing {label} module", device_id, "UPDATE")
+
+        push_result = await adb("push", str(module_path), "/data/local/tmp/pif.zip")
+        if push_result.returncode != 0:
+            log(f"Failed to push module: {output_of(push_result)}", device_id, "ERROR")
+            return False
+
+        update_progress(40)
+
+        # An update keeps the old folder, because the module installers copy the
+        # user's settings from it (e.g. custom.pif.prop). When Fix replaces Fork or
+        # vice versa those files do not fit, so the folder is moved away first.
+        installed = await su(f"cat {module_dir}/module.prop")
+        installed_prop = parse_module_prop(installed.stdout) if installed.returncode == 0 else {}
+        if installed_prop and not is_same_module(installed_prop, module_prop):
+            log(f"Replacing PlayIntegrity{module_kind(installed_prop)} with {label}", device_id, "UPDATE")
+            moved = await su(f"rm -rf {backup_dir} && mv {module_dir} {backup_dir}")
+            if moved.returncode != 0:
+                log(f"Could not move the old module away: {output_of(moved)}", device_id, "ERROR")
+                return False
+            backup_source = module_dir
+
+        log(f"Installing {label} module", device_id, "UPDATE")
+        install_result = await su("magisk --install-module /data/local/tmp/pif.zip")
+        if install_result.returncode != 0:
+            log(f"Module installation failed: {output_of(install_result)}", device_id, "ERROR")
+            return False
+
+        update_progress(60)
+
+        # Verify module was installed: until the reboot Magisk keeps it in modules_update
+        verify_result = await su(
+            f"cat /data/adb/modules_update/{module_id}/module.prop 2>/dev/null || cat {module_dir}/module.prop"
+        )
+        if not is_expected(verify_result):
+            log(f"Module not found after installation: {output_of(verify_result)}", device_id, "ERROR")
+            return False
+
+        # The new module is in place: remove what it replaces
+        backup_source = None
+        leftovers = [backup_dir] + [f"/data/adb/modules/{other}" for other in PIF_MODULE_IDS if other != module_id]
+        await su(f"rm -rf {' '.join(leftovers)}")
+        await adb("shell", "rm -f /data/local/tmp/pif.zip")
+
+        update_progress(70)
+        log(f"Rebooting to apply {label} module", device_id, "UPDATE")
+        await notify_device_reboot(device_name, device_id, f"applying {label} module {version}")
+
+        if not await reboot_and_wait(device_id):
             log("Did not come back online after reboot, installation status uncertain", device_id, "ERROR")
-            cleanup_installation()
             return False
-            
-        # Verify module is actually enabled
-        await asyncio.sleep(10)  # Give a moment for the system to stabilize
-        
+
         update_progress(95)
-        
-        # Final verification
-        final_verify = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", f"su -c 'cat {module_dir}/module.prop'"]
-        )
-        
-        if final_verify.returncode != 0 or "No such file" in final_verify.stderr:
-            log(f"Module not properly installed after reboot: {final_verify.stderr}", device_id, "ERROR")
-            cleanup_installation()
+
+        # Final verification, root access can take a moment after the boot
+        for attempt in range(6):
+            final_verify = await su(f"cat {module_dir}/module.prop")
+            if is_expected(final_verify):
+                break
+            await asyncio.sleep(5)
+        else:
+            log(f"Module not properly installed after reboot: {output_of(final_verify)}", device_id, "ERROR")
             return False
-            
-        module_enabled = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", f"su -c '[ -f {module_dir}/disable ] && echo disabled || echo enabled'"]
-        )
-        
+
+        module_enabled = await su(f"[ -f {module_dir}/disable ] && echo disabled || echo enabled")
         if "disabled" in module_enabled.stdout:
             log("Warning: Module is installed but appears to be disabled", device_id, "UPDATE")
 
@@ -5583,50 +5863,51 @@ async def _install_module_with_progress_impl(device_ip: str, module_path=None, m
 
         device_status_cache.clear()
         version_manager.mark_for_refresh(device_id)
-        log("FORK update successfully completed", device_id, "UPDATE")
-        
+        log(f"{label} {version} successfully installed", device_id, "UPDATE")
+
         # Clear GitHub API cache to ensure fresh version info on next check
         clear_github_api_cache()
 
         # Now that we've verified installation, send notification
-        await notify_update_installed(device_name, device_id, "PlayIntegrityFork", version)
-        
+        await notify_update_installed(device_name, device_id, label, version)
+
         status_data = await get_status_data()
         await ws_manager.broadcast(status_data)
-        
+
         update_progress(100)
         await asyncio.sleep(2)
-        
-        # Successful completion cleanup
-        update_in_progress = False
-        current_progress = 0
-        
+
         return True
-    
+
     except Exception as e:
         log(f"Module installation error: {str(e)}", device_ip, "ERROR")
         traceback.print_exc()
-        cleanup_installation()
         return False
-    
+
     finally:
+        if backup_source:
+            try:
+                restored = await su(f"rm -rf {backup_source} && mv {backup_dir} {backup_source}")
+                log("Previous module restored" if restored.returncode == 0
+                    else f"Could not restore the previous module: {output_of(restored)}", device_id, "UPDATE")
+            except Exception as e:
+                log(f"Could not restore the previous module: {e}", device_id, "ERROR")
         # Clear update status
+        update_in_progress = False
+        current_progress = 0
         clear_device_update_status(device_ip)
 
 def parse_version(v: str):
     """
     Parses a version string (e.g. "1.2.3" or "v1.2.3") into a tuple of integers.
+    Suffixes are ignored: "4.9-inject-s" is (4, 9, 0), "4.7-1-inject-s" is (4, 7, 1).
     If the string is not correctly formatted, an empty tuple is returned.
     """
     try:
-        v = v.strip().lstrip("v")
-        parts = []
-        for part in v.split('.'):
-            if part.isdigit():
-                parts.append(int(part))
-        
-        if not parts:
+        match = re.match(r'v?(\d+(?:[.-]\d+)*)', v.strip())
+        if not match:
             return ()
+        parts = [int(part) for part in re.split(r'[.-]', match.group(1))]
             
         while len(parts) < 3:
             parts.append(0)
@@ -6542,6 +6823,7 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(startup_apk_and_key_check())
     
     # Start background tasks
+    asyncio.create_task(vps_monitor_task())
     asyncio.create_task(update_api_status())
     asyncio.create_task(workers_live_task())
     asyncio.create_task(scheduled_update_task())
@@ -6834,8 +7116,28 @@ async def settings_page(request: Request):
     
     return templates.TemplateResponse(request, "settings.html", {
         "config": config,
-        "token_valid": token_valid
+        "token_valid": token_valid,
+        "vps_status": vps_manager.status()
     })
+
+@app.get("/api/vps-status")
+async def api_vps_status(request: Request):
+    """Selected VPS mode, active server and health of both servers"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    return vps_manager.status()
+
+@app.post("/settings/save-vps-mode")
+async def settings_save_vps_mode(request: Request, background_tasks: BackgroundTasks, vps_mode: str = Form(...)):
+    """Saves the VPS mode; it applies from the next request, without restart"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    if vps_mode not in VPS_MODES:
+        return JSONResponse({"error": "Invalid VPS mode"}, status_code=400)
+    vps_manager.set_mode(vps_mode)
+    # Refresh the health of both servers after answering, the page polls the result
+    background_tasks.add_task(vps_manager.check)
+    return vps_manager.status()
 
 @app.post("/settings/save-api", response_class=HTMLResponse)
 def settings_save_api(
@@ -7187,7 +7489,7 @@ def update_memory_threshold(request: Request, device_ip: str = Form(...), memory
     return RedirectResponse(url="/settings", status_code=302)
 
 @app.post("/pif/device-update", response_class=HTMLResponse)
-async def pif_device_update(request: Request, device_ip: str = Form(...), version: str = Form(...), module_type: str = Form("fork")):
+async def pif_device_update(request: Request, device_ip: str = Form(...), version: str = Form(...), module_type: str = Form("fork"), source_repo: str = Form("")):
     global update_in_progress, current_progress
 
     device_id = format_device_id(device_ip)
@@ -7199,12 +7501,13 @@ async def pif_device_update(request: Request, device_ip: str = Form(...), versio
         update_in_progress = True
         update_progress(10)
         
-        versions = await fetch_available_module_versions(module_type)
+        versions = await fetch_available_module_versions()
         update_progress(20)
         
         target_version = None
         for ver in versions:
-            if ver["version"] == version and ver["module_type"] == module_type:
+            if (ver["version"] == version and ver["module_type"] == module_type
+                    and (not source_repo or ver["source_repo"] == source_repo)):
                 target_version = ver
                 break
         
@@ -7226,7 +7529,7 @@ async def pif_device_update(request: Request, device_ip: str = Form(...), versio
         
         update_progress(60)
         
-        success = await install_module_with_progress(device_ip, module_file, module_type)
+        success = await install_module_with_progress(device_ip, module_file)
         
         if success:
             return RedirectResponse(url="/status?success=Module update completed", status_code=302)
@@ -7603,9 +7906,24 @@ def get_module_sources(request: Request):
     sources = config.get("pif_module_sources", [])
     return {"sources": sources}
 
+@app.get("/api/module-releases")
+async def api_module_releases(request: Request, repo: str):
+    """Releases of one configured module source"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    
+    source = next((s for s in load_config().get("pif_module_sources", []) if s.get("repo") == repo), None)
+    if not source:
+        return JSONResponse({"error": "Unknown module source"}, status_code=404)
+    
+    releases, error = await get_source_releases(repo, source.get("name", repo))
+    return {"releases": releases, "error": error}
+
 def extract_repo_from_url(url_or_repo: str) -> str:
     """Extract owner/repo from a GitHub URL or return the input if already in correct format"""
-    url_or_repo = url_or_repo.strip()
+    url_or_repo = re.split(r'[?#]', url_or_repo.strip())[0].rstrip("/")
+    if url_or_repo.endswith(".git"):
+        url_or_repo = url_or_repo[:-4]
     
     # If it's already in owner/repo format
     if "/" in url_or_repo and not url_or_repo.startswith("http") and len(url_or_repo.split("/")) == 2:
@@ -7621,8 +7939,23 @@ def extract_repo_from_url(url_or_repo: str) -> str:
     
     return url_or_repo  # Return as-is if we can't parse it
 
+async def check_module_source(repo: str, source_name: str) -> Optional[str]:
+    """Checks that the newest release of a repo is a PlayIntegrity module. Returns the problem, None if usable."""
+    releases, error = await get_source_releases(repo, source_name)
+    if error:
+        return error
+    if not releases:
+        return "No release with a module ZIP found in this repository"
+    module_path = await download_module_version(releases[0])
+    if not module_path:
+        return "The newest release could not be downloaded or is not a Magisk module"
+    if read_module_zip_prop(module_path).get("id") not in PIF_MODULE_IDS:
+        module_path.unlink(missing_ok=True)
+        return "The newest release is not a PlayIntegrity module"
+    return None
+
 @app.post("/settings/add-module-source", response_class=HTMLResponse)
-def add_module_source(
+async def add_module_source(
     request: Request,
     source_name: str = Form(...),
     source_repo: str = Form(...)
@@ -7631,18 +7964,25 @@ def add_module_source(
     if redirect := require_login(request):
         return redirect
     
-    config = load_config()
-    sources = config.get("pif_module_sources", [])
-    
     # Extract repo from URL if needed (handles both "owner/repo" and "https://github.com/owner/repo/...")
     repo = extract_repo_from_url(source_repo)
     
     # Validate repo format (owner/repo)
-    if "/" not in repo or len(repo.split("/")) != 2:
+    if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', repo):
         return RedirectResponse(url="/settings?error=Invalid+repo+format.+Use+owner/repo", status_code=302)
     
-    # Check if repo already exists
-    if any(s.get("repo") == repo for s in sources):
+    def already_exists(config):
+        return any(s.get("repo", "").lower() == repo.lower() for s in config.get("pif_module_sources", []))
+    
+    if not already_exists(load_config()):
+        if problem := await check_module_source(repo, source_name):
+            log(f"Module source {repo} not added: {problem}", None, "CONFIG")
+            return RedirectResponse(url=f"/settings?error={quote(f'{repo}: {problem}')}", status_code=302)
+    
+    # Read the config after the check, it can have changed meanwhile
+    config = load_config()
+    sources = config.get("pif_module_sources", [])
+    if already_exists(config):
         return RedirectResponse(url="/settings?error=Repository+already+exists", status_code=302)
     
     new_source = {
@@ -7659,7 +7999,7 @@ def add_module_source(
     clear_github_api_cache()
     
     log(f"Added module source: {source_name} ({repo})", None, "CONFIG")
-    return RedirectResponse(url="/settings", status_code=302)
+    return RedirectResponse(url=f"/settings?success={quote(f'Module source {source_name} added')}", status_code=302)
 
 @app.post("/settings/delete-module-source", response_class=HTMLResponse)
 def delete_module_source(request: Request, repo: str = Form(...)):

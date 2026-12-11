@@ -179,7 +179,7 @@
                     </div>
 
                     <div class="dropdown relative"
-                        x-data="{ open: false, versions: [], async init() { try { const resp = await fetch('/api/all-module-versions'); const data = await resp.json(); this.versions = (data && data.all) ? data.all.filter(v => v.module_type === 'fork').slice(0, 2) : []; } catch (e) { console.error('Error fetching module versions:', e); this.versions = []; } }, formatDate(dateString) { try { const d = new Date(dateString); return d.toLocaleDateString(); } catch (e) { return dateString; } } }">
+                        x-data="{ open: false, versions: [], async init() { try { const resp = await fetch('/api/all-module-versions'); const data = await resp.json(); this.versions = (data && data.all) ? data.all : []; } catch (e) { console.error('Error fetching module versions:', e); this.versions = []; } }, formatDate(dateString) { try { const d = new Date(dateString); return d.toLocaleDateString(); } catch (e) { return dateString; } } }">
                         <button @click="open = !open"
                             class="w-full justify-center px-3 py-2 bg-purple-900/40 hover:bg-purple-900/60 text-purple-100 rounded-md text-xs border border-purple-700 inline-flex items-center"
                             type="button">
@@ -195,9 +195,9 @@
                             <div class="py-2 px-2">
                                 <div class="max-h-60 overflow-y-auto divide-y divide-gray-700">
                                     <template x-for="version in versions"
-                                        :key="`${version.module_type}-${version.version}`">
+                                        :key="`${version.source_repo}-${version.version}`">
                                         <button type="button"
-                                            @click="updateDeviceModule(device.ip, version.version, version.module_type)"
+                                            @click="updateDeviceModule(device.ip, version.version, version.module_type, version.source_repo)"
                                             class="block w-full text-left px-4 py-2 text-sm hover:bg-gray-800 transition-colors">
                                             <div class="flex justify-between items-center">
                                                 <div>
@@ -205,7 +205,7 @@
                                                     <span class="text-xs text-gray-500 ml-1"
                                                         x-text="formatDate(version.published_at)"></span>
                                                 </div>
-                                                <span class="px-1.5 py-0.5 text-xs rounded bg-blue-900/40 text-blue-300 border border-blue-800">Fork</span>
+                                                <span class="px-1.5 py-0.5 text-xs rounded bg-blue-900/40 text-blue-300 border border-blue-800" x-text="version.module_type === 'fork' ? 'Fork' : 'Fix'" :title="version.source_name"></span>
                                             </div>
                                         </button>
                                     </template>
@@ -528,7 +528,7 @@
                                             </div>
                                         </div>
                                     </div>
-                                    <div class="relative" x-data="{ open: false, menuStyle: '', versions: [], async init() { try { const resp = await fetch('/api/all-module-versions'); const data = await resp.json(); this.versions = (data && data.all) ? data.all.filter(v => v.module_type === 'fork').slice(0, 2) : []; } catch (e) { console.error('Error fetching module versions:', e); this.versions = []; } }, formatDate(dateString) { try { const d = new Date(dateString); return d.toLocaleDateString(); } catch (e) { return dateString; } } }"
+                                    <div class="relative" x-data="{ open: false, menuStyle: '', versions: [], async init() { try { const resp = await fetch('/api/all-module-versions'); const data = await resp.json(); this.versions = (data && data.all) ? data.all : []; } catch (e) { console.error('Error fetching module versions:', e); this.versions = []; } }, formatDate(dateString) { try { const d = new Date(dateString); return d.toLocaleDateString(); } catch (e) { return dateString; } } }"
                                         @scroll.window="open = false" @resize.window="open = false">
                                         <button type="button" title="Update PIF module" aria-label="Update PIF module"
                                             @click="open = !open; if (open) menuStyle = menuPosition($el, 288)"
@@ -539,16 +539,16 @@
                                         <div x-show="open" x-cloak @click.away="open = false" :style="menuStyle"
                                             class="fixed rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-50">
                                             <div class="py-2 px-2 max-h-72 overflow-y-auto divide-y divide-gray-700">
-                                                <template x-for="version in versions" :key="`${version.module_type}-${version.version}`">
+                                                <template x-for="version in versions" :key="`${version.source_repo}-${version.version}`">
                                                     <button type="button"
-                                                        @click="open = false; updateDeviceModule(device.ip, version.version, version.module_type)"
+                                                        @click="open = false; updateDeviceModule(device.ip, version.version, version.module_type, version.source_repo)"
                                                         class="block w-full text-left px-4 py-2 text-sm hover:bg-gray-800 transition-colors">
                                                         <div class="flex justify-between items-center gap-2">
                                                             <div>
                                                                 <span class="text-white font-medium" x-text="version.name"></span>
                                                                 <span class="text-xs text-gray-500 ml-1" x-text="formatDate(version.published_at)"></span>
                                                             </div>
-                                                            <span class="px-1.5 py-0.5 text-xs rounded bg-blue-900/40 text-blue-300 border border-blue-800">Fork</span>
+                                                            <span class="px-1.5 py-0.5 text-xs rounded bg-blue-900/40 text-blue-300 border border-blue-800" x-text="version.module_type === 'fork' ? 'Fork' : 'Fix'" :title="version.source_name"></span>
                                                         </div>
                                                     </button>
                                                 </template>
@@ -1124,12 +1124,9 @@
                     });
             },
 
-            // Filter versions - fork only, max 2
+            // Module versions (all releases of the enabled sources)
             filteredVersions() {
-                if (!this.versions) return [];
-                return this.versions
-                    .filter(v => v.module_type === 'fork')
-                    .slice(0, 2);
+                return this.versions || [];
             },
 
             // Legacy method - kept for compatibility
@@ -1234,13 +1231,14 @@
             },
 
             // Update Module on single device
-            updateDeviceModule(deviceIp, version, moduleType) {
+            updateDeviceModule(deviceIp, version, moduleType, sourceRepo) {
                 this.showUpdateModal = true;
 
                 const formData = new FormData();
                 formData.append('device_ip', deviceIp);
                 formData.append('version', version);
                 formData.append('module_type', moduleType);
+                formData.append('source_repo', sourceRepo || '');
 
                 fetch('/pif/device-update', {
                     method: 'POST',

@@ -126,6 +126,7 @@ Add devices via the web interface using:
 - `discord_bot_role_id`: Role ID required to execute bot commands (optional)
 - `discord_bot_notify_channel_id`: Channel ID for status notifications (optional)
 - `device_token`: Authentication token for external API access
+- `vps_mode`: Server used for token validation and MapWorld downloads: `auto` (default, Main VPS with automatic fallback to the Rescue VPS), `main` or `rescue`
 
 ## 🎯 Usage
 
