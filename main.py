@@ -1145,20 +1145,23 @@ def _ensure_vps_response(response: httpx.Response, expect: str) -> None:
     """
     Raises VPSUnavailable when the response does not come from a working service.
     expect: "api" (JSON object with a "success" field) or "file" (a download).
-    Other errors such as 404 are left to the caller: the server itself is up.
+
+    A blocked country does not always get a 403: the packets can be dropped
+    (timeout), the connection reset, or the request redirected to a block page.
+    So for the API only its own JSON counts as an answer, whatever the status:
+    it refuses an invalid token with a 403 + JSON, which must not switch server.
+    A file must come with 200 and not be a web page.
     """
     status = response.status_code
-    if status in (403, 408, 429, 451) or status >= 500:
-        raise VPSUnavailable(f"HTTP {status}", response)
-    if status != 200:
-        return
     if expect == "api":
         try:
             body = response.json()
         except ValueError:
             body = None
         if not isinstance(body, dict) or "success" not in body:
-            raise VPSUnavailable("unexpected response (not the Protomines API)", response)
+            raise VPSUnavailable(f"HTTP {status}, not the Protomines API", response)
+    elif status != 200:
+        raise VPSUnavailable(f"HTTP {status}", response)
     elif "text/html" in response.headers.get("content-type", "").lower():
         raise VPSUnavailable("HTML page received instead of the file", response)
 
@@ -1267,9 +1270,7 @@ class VPSManager:
                         timeout=httpx.Timeout(VPS_PROBE_TIMEOUT, connect=VPS_CONNECT_TIMEOUT)
                     )
                 _ensure_vps_response(response, "api")
-                if response.status_code == 200:
-                    return True, ""
-                error = f"HTTP {response.status_code}"
+                return True, ""
             except Exception as e:
                 error = str(e) or type(e).__name__
         return False, error
