@@ -336,7 +336,7 @@
                     </div>
                     <p class="mt-2 text-sm text-gray-400">This token will be synchronized to all devices before starting
                         MapWorld. The token is used for Discord authentication and must be the same across all devices.
-                        Get your token from <a href="https://protomines.ddns.net/" target="_blank" class="text-blue-400 hover:underline">protomines.ddns.net</a>.
+                        Get your token from <a href="https://{{ vps_status.active_host }}/" target="_blank" class="text-blue-400 hover:underline">{{ vps_status.active_host }}</a>.
                     </p>
                 </div>
                 <div>
@@ -350,6 +350,61 @@
                     </button>
                 </div>
             </form>
+        </div>
+    </div>
+
+    <!-- VPS Server Selection -->
+    <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6" x-data="vpsSelection()">
+        <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
+            <h2 class="text-xl font-medium text-white">VPS Server Selection</h2>
+        </div>
+        <div class="p-6 space-y-4">
+            <div>
+                <label for="vps_mode" class="block text-sm font-medium text-gray-300 mb-1">Server</label>
+                <div class="flex items-center gap-3">
+                    <select id="vps_mode" x-model="mode" @change="save()" :disabled="saving"
+                        class="bg-gray-700 border border-gray-600 text-white text-sm rounded-md focus:ring-blue-500 focus:border-blue-500 block w-full max-w-xl p-2.5">
+                        <option value="auto">Auto (Recommended)</option>
+                        <option value="main">Main VPS</option>
+                        <option value="rescue">Rescue VPS</option>
+                    </select>
+                    <span x-show="saved" style="display: none" class="text-sm text-green-400">Saved</span>
+                    <span x-show="error" style="display: none" class="text-sm text-red-400" x-text="error"></span>
+                </div>
+                <p class="mt-2 text-sm text-gray-400">Server used for token validation and MapWorld downloads. Auto uses
+                    the Main VPS and switches to the Rescue VPS while Main is unreachable. Changes apply immediately.</p>
+            </div>
+
+            <div x-show="status.fallback" style="display: none"
+                class="bg-yellow-900/30 border border-yellow-700 text-yellow-400 px-4 py-3 rounded text-sm">
+                <p class="font-medium">Fallback active: using the Rescue VPS<span
+                        x-text="status.fallback_since ? ' since ' + new Date(status.fallback_since * 1000).toLocaleString() : ''"></span></p>
+                <p class="mt-1" x-text="status.fallback_reason"></p>
+            </div>
+
+            <div class="grid grid-cols-1 md:grid-cols-3 gap-4">
+                <template x-for="key in ['main', 'rescue']" :key="key">
+                    <div class="bg-gray-800/40 border border-gray-700 rounded-lg p-4">
+                        <div class="flex items-center justify-between gap-2">
+                            <span class="text-sm font-medium text-gray-100" x-text="status.servers[key].name"></span>
+                            <span class="px-2 py-1 text-xs rounded-full" :class="badgeClass(status.servers[key].online)"
+                                x-text="badgeText(status.servers[key].online)"></span>
+                        </div>
+                        <div class="mt-1 text-xs text-gray-400" x-text="status.servers[key].host"></div>
+                        <div x-show="status.servers[key].error" class="mt-1 text-xs text-red-400 break-words"
+                            x-text="status.servers[key].error"></div>
+                    </div>
+                </template>
+                <div class="bg-gray-800/40 border border-gray-700 rounded-lg p-4">
+                    <div class="flex items-center justify-between gap-2">
+                        <span class="text-sm font-medium text-gray-100">Active Server</span>
+                        <span class="px-2 py-1 text-xs rounded-full"
+                            :class="status.fallback ? 'bg-yellow-900/50 text-yellow-400' : 'bg-blue-900/50 text-blue-400'"
+                            x-text="status.active === 'main' ? 'Main' : 'Rescue'"></span>
+                    </div>
+                    <div class="mt-1 text-xs text-gray-400" x-text="status.active_host"></div>
+                </div>
+            </div>
         </div>
     </div>
 
@@ -1407,6 +1462,68 @@
             <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z" />
         `;
         }
+    }
+
+    // Alpine.js component for the VPS server selection
+    function vpsSelection() {
+        const initial = {{ vps_status | tojson }};
+        return {
+            status: initial,
+            mode: initial.mode,
+            saving: false,
+            saved: false,
+            error: '',
+
+            init() {
+                // Keep the server status up to date while the page is open
+                setInterval(() => this.load(), 10000);
+            },
+
+            async load() {
+                if (this.saving) return;
+                try {
+                    const res = await fetch('/api/vps-status');
+                    if (res.ok && !this.saving) this.apply(await res.json());
+                } catch (e) {
+                    // Keep the last known status
+                }
+            },
+
+            async save() {
+                this.saving = true;
+                this.saved = false;
+                this.error = '';
+                try {
+                    const formData = new FormData();
+                    formData.append('vps_mode', this.mode);
+                    const res = await fetch('/settings/save-vps-mode', { method: 'POST', body: formData });
+                    const data = await res.json();
+                    if (!res.ok) throw new Error(data.error || 'Failed to save');
+                    this.apply(data);
+                    this.saved = true;
+                    setTimeout(() => { this.saved = false; }, 3000);
+                } catch (e) {
+                    this.mode = this.status.mode;
+                    this.error = e.message || 'Failed to save';
+                } finally {
+                    this.saving = false;
+                }
+            },
+
+            apply(status) {
+                this.status = status;
+                this.mode = status.mode;
+            },
+
+            badgeText(online) {
+                return online === null ? 'Checking...' : (online ? 'Online' : 'Offline');
+            },
+
+            badgeClass(online) {
+                if (online === null) return 'bg-gray-700 text-gray-400';
+                return online ? 'bg-green-900/50 text-green-400' : 'bg-red-900/50 text-red-400';
+            }
+        };
     }
 
     // Alpine.js component for APK upload

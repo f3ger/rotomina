@@ -651,6 +651,7 @@ def load_config():
         "devices": [],
         "users": [],
         "discord_webhook_url": "",
+        "vps_mode": "auto",
         "pif_auto_update_enabled": True,
         "pogo_auto_update_enabled": True,
         "pif_module_sources": [
@@ -715,6 +716,7 @@ def load_config():
         config.setdefault("pif_auto_update_enabled", True)
         config.setdefault("pogo_auto_update_enabled", True)
         config.setdefault("device_token", "")
+        config.setdefault("vps_mode", "auto")
         config.setdefault("discord_bot_token", "")
         config.setdefault("discord_bot_channel_id", "")
         config.setdefault("discord_bot_role_id", "")
@@ -1210,6 +1212,260 @@ async def notify_update_failed(device_name: str, ip: str, update_type: str, reas
                        "Update Failed", DISCORD_COLOR_RED)
 
 
+# ─────────────────────────── VPS Server Selection ───────────────────────────
+# Every request to the Protomines backend (token validation, MapWorld download)
+# goes through vps_call()/vps_request(), which pick the server from the
+# "vps_mode" setting: auto (Main first, Rescue as fallback), main or rescue.
+
+VPS_SERVERS = {
+    "main": {"name": "Main VPS", "host": "protomines.ddns.net"},
+    "rescue": {"name": "Rescue VPS", "host": "protomines.zapto.org"},
+}
+VPS_MODES = ("auto", "main", "rescue")
+VPS_TOKEN_PATH = "/api/access/get_access_status.php"
+VPS_MAPWORLD_PATH = "/apk/MapWorld-release.zip"
+VPS_CONNECT_TIMEOUT = 5       # seconds; a blocked server usually drops packets silently
+VPS_PROBE_TIMEOUT = 8         # seconds for one health check request
+VPS_CHECK_INTERVAL = 60       # seconds between two health checks
+VPS_FAILBACK_SUCCESSES = 3    # consecutive good checks of Main before returning to it
+VPS_FAILBACK_COOLDOWN = 600   # minimum seconds on Rescue before returning to Main
+
+
+class VPSUnavailable(Exception):
+    """The server answered, but not with the Protomines service (block page, 403, 5xx...)."""
+    def __init__(self, message: str, response: Optional[httpx.Response] = None):
+        super().__init__(message)
+        self.response = response
+
+
+def _ensure_vps_response(response: httpx.Response, expect: str) -> None:
+    """
+    Raises VPSUnavailable when the response does not come from a working service.
+    expect: "api" (JSON object with a "success" field) or "file" (a download).
+    Other errors such as 404 are left to the caller: the server itself is up.
+    """
+    status = response.status_code
+    if status in (403, 408, 429, 451) or status >= 500:
+        raise VPSUnavailable(f"HTTP {status}", response)
+    if status != 200:
+        return
+    if expect == "api":
+        try:
+            body = response.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict) or "success" not in body:
+            raise VPSUnavailable("unexpected response (not the Protomines API)", response)
+    elif "text/html" in response.headers.get("content-type", "").lower():
+        raise VPSUnavailable("HTML page received instead of the file", response)
+
+
+class VPSManager:
+    """Tracks the health of both servers and decides which one is active."""
+
+    def __init__(self):
+        self.health = {
+            key: {"online": None, "error": "", "last_check": None, "successes": 0}
+            for key in VPS_SERVERS
+        }
+        self._auto_active = "main"
+        self._switched_at = 0.0       # time.monotonic() of the last automatic switch
+        self.fallback_since = None    # unix time, for the UI
+        self.fallback_reason = ""
+        self._check_lock = asyncio.Lock()
+
+    @property
+    def mode(self) -> str:
+        mode = load_config().get("vps_mode", "auto")
+        return mode if mode in VPS_MODES else "auto"
+
+    @property
+    def active(self) -> str:
+        mode = self.mode
+        return self._auto_active if mode == "auto" else mode
+
+    def candidates(self) -> List[str]:
+        """Servers to try for a request, in order. Only Auto has a second one."""
+        mode = self.mode
+        if mode != "auto":
+            return [mode]
+        return [self._auto_active] + [key for key in VPS_SERVERS if key != self._auto_active]
+
+    def set_mode(self, mode: str) -> None:
+        """Saves the mode; the next request already uses it."""
+        config = load_config()
+        config["vps_mode"] = mode
+        save_config(config)
+        # Auto starts again from Main, unless it is already known to be down
+        self._auto_active = "main"
+        self.fallback_since = None
+        self.fallback_reason = ""
+        if mode == "auto":
+            self._evaluate()
+        # A validation result obtained from the previous server must not be reused
+        _token_validation_cache.clear()
+        log(f"VPS mode set to '{mode}', active server: {VPS_SERVERS[self.active]['host']}", None, "CONFIG")
+
+    def record(self, key: str, online: bool, error: str = "", probe: bool = False) -> None:
+        """Stores a health result, from a periodic check or from a real request."""
+        state = self.health[key]
+        if state["online"] != online:
+            log(f"{VPS_SERVERS[key]['name']} is {'online' if online else f'offline: {error}'}",
+                None, "INFO" if online else "WARNING")
+        state["online"] = online
+        state["error"] = "" if online else error
+        state["last_check"] = time.time()
+        if not online:
+            state["successes"] = 0
+        elif probe:
+            state["successes"] += 1
+
+    def switch_to(self, key: str, reason: str) -> None:
+        """Changes the active server of the Auto mode."""
+        if self.mode != "auto" or self._auto_active == key:
+            return
+        self._auto_active = key
+        self._switched_at = time.monotonic()
+        if key == "rescue":
+            self.fallback_since = time.time()
+            self.fallback_reason = reason
+        else:
+            self.fallback_since = None
+            self.fallback_reason = ""
+        log(f"VPS auto mode switched to {VPS_SERVERS[key]['name']}: {reason}", None, "WARNING")
+
+    def _evaluate(self) -> None:
+        """Applies the Auto rules to the last known health of both servers."""
+        main, rescue = self.health["main"], self.health["rescue"]
+        if self._auto_active == "main":
+            if main["online"] is False and rescue["online"]:
+                self.switch_to("rescue", f"Main unavailable ({main['error']})")
+        elif main["online"]:
+            if rescue["online"] is False:
+                self.switch_to("main", "Rescue unavailable, Main online")
+            elif (main["successes"] >= VPS_FAILBACK_SUCCESSES
+                    and time.monotonic() - self._switched_at >= VPS_FAILBACK_COOLDOWN):
+                self.switch_to("main", "Main is stable again")
+
+    async def _probe(self, key: str) -> Tuple[bool, str]:
+        """
+        Checks that the API really answers, not just DNS or the TCP port. A GET
+        without token gets a small JSON refusal. One retry, so that a single
+        lost packet does not count as an outage.
+        """
+        error = ""
+        for attempt in range(2):
+            if attempt:
+                await asyncio.sleep(2)
+            try:
+                async with httpx.AsyncClient() as client:
+                    response = await client.get(
+                        f"https://{VPS_SERVERS[key]['host']}{VPS_TOKEN_PATH}",
+                        timeout=httpx.Timeout(VPS_PROBE_TIMEOUT, connect=VPS_CONNECT_TIMEOUT)
+                    )
+                _ensure_vps_response(response, "api")
+                if response.status_code == 200:
+                    return True, ""
+                error = f"HTTP {response.status_code}"
+            except Exception as e:
+                error = str(e) or type(e).__name__
+        return False, error
+
+    async def check(self) -> None:
+        """Checks both servers (also in manual mode, for the Settings page)."""
+        async with self._check_lock:
+            keys = list(VPS_SERVERS)
+            results = await asyncio.gather(*(self._probe(key) for key in keys))
+            for key, (online, error) in zip(keys, results):
+                self.record(key, online, error, probe=True)
+            if self.mode == "auto":
+                self._evaluate()
+
+    def status(self) -> dict:
+        """State shown in the Settings page."""
+        mode, active = self.mode, self.active
+        fallback = mode == "auto" and active == "rescue"
+        return {
+            "mode": mode,
+            "active": active,
+            "active_host": VPS_SERVERS[active]["host"],
+            "fallback": fallback,
+            "fallback_since": self.fallback_since if fallback else None,
+            "fallback_reason": self.fallback_reason if fallback else "",
+            "servers": {
+                key: {
+                    **server,
+                    "online": self.health[key]["online"],
+                    "error": self.health[key]["error"],
+                    "last_check": self.health[key]["last_check"],
+                }
+                for key, server in VPS_SERVERS.items()
+            },
+        }
+
+
+vps_manager = VPSManager()
+
+
+def get_active_vps() -> str:
+    """Host name of the server currently in use."""
+    return VPS_SERVERS[vps_manager.active]["host"]
+
+
+async def vps_call(operation):
+    """
+    Runs `await operation(base_url)` against the active server. In Auto mode, if
+    that server is unavailable, runs it once more against the other one and, when
+    that works, makes it the active server. Never tries more than two servers;
+    the last error is raised when none works.
+    """
+    last_error = None
+    for key in vps_manager.candidates():
+        try:
+            result = await operation(f"https://{VPS_SERVERS[key]['host']}")
+        except (httpx.RequestError, VPSUnavailable) as e:
+            error = str(e) or type(e).__name__
+            vps_manager.record(key, False, error)
+            log(f"Request to {VPS_SERVERS[key]['name']} failed: {error}", None, "WARNING")
+            last_error = e
+            continue
+        vps_manager.record(key, True)
+        if last_error is not None:
+            vps_manager.switch_to(key, f"Request failed ({str(last_error) or type(last_error).__name__})")
+        return result
+    raise last_error
+
+
+async def vps_request(method: str, path: str, expect: str, timeout: float, **kwargs) -> httpx.Response:
+    """Sends one request to the active server, with the fallback of vps_call()."""
+    async def operation(base_url: str) -> httpx.Response:
+        async with httpx.AsyncClient() as client:
+            response = await client.request(
+                method, base_url + path,
+                timeout=httpx.Timeout(timeout, connect=VPS_CONNECT_TIMEOUT), **kwargs
+            )
+        _ensure_vps_response(response, expect)
+        return response
+
+    try:
+        return await vps_call(operation)
+    except VPSUnavailable as e:
+        # Plain HTTP errors are handled by the callers, which check the status code
+        if e.response is not None and e.response.status_code != 200:
+            return e.response
+        raise
+
+
+async def vps_monitor_task():
+    """Periodically checks both servers, to detect outages and the return of Main."""
+    while True:
+        try:
+            await vps_manager.check()
+        except Exception as e:
+            log(f"VPS check error: {e}", None, "ERROR")
+        await asyncio.sleep(VPS_CHECK_INTERVAL)
+
+
 # Token Validation Functions
 
 # Cache for token validation results: {token_hash: (is_valid, message, timestamp)}
@@ -1243,67 +1499,62 @@ async def validate_device_token(token: str, bypass_cache: bool = False) -> Tuple
             log(f"Token validation from cache: valid={cached_valid}", None, "CONFIG")
             return (cached_valid, cached_msg)
 
-    # Fixed internal validation URL
-    validation_url = "https://protomines.ddns.net/api/access/get_access_status.php"
-
     max_retries = 3
     for attempt in range(max_retries):
         try:
-            async with httpx.AsyncClient() as client:
-                response = await client.post(
-                    validation_url,
-                    json={"encoded_token": token_stripped},
-                    headers={"Content-Type": "application/json"},
-                    timeout=15
-                )
+            # Server chosen by the VPS selection, with automatic fallback in Auto mode
+            response = await vps_request(
+                "POST", VPS_TOKEN_PATH, expect="api", timeout=15,
+                json={"encoded_token": token_stripped}
+            )
 
-                if response.status_code >= 500 and attempt < max_retries - 1:
-                    wait_time = 2 ** attempt  # 1s, 2s
-                    log(f"Token validation API returned {response.status_code}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
-                    await asyncio.sleep(wait_time)
-                    continue
+            if response.status_code >= 500 and attempt < max_retries - 1:
+                wait_time = 2 ** attempt  # 1s, 2s
+                log(f"Token validation API returned {response.status_code}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
+                await asyncio.sleep(wait_time)
+                continue
 
-                if response.status_code != 200:
-                    log(f"Token validation API returned status {response.status_code}", None, "ERROR")
-                    return (False, f"API error: HTTP {response.status_code}")
+            if response.status_code != 200:
+                log(f"Token validation API returned status {response.status_code}", None, "ERROR")
+                return (False, f"API error: HTTP {response.status_code}")
 
-                result = response.json()
+            result = response.json()
 
-                success = result.get("success", False)
-                message = result.get("message", "Unknown response")
-                # Optional: If the API returns specific access levels or device tokens, they can be handled here (added in 3.00+)
-                device_token = result.get("device_token", None)
+            success = result.get("success", False)
+            message = result.get("message", "Unknown response")
+            # Optional: If the API returns specific access levels or device tokens, they can be handled here (added in 3.00+)
+            device_token = result.get("device_token", None)
 
-                # If a device_token was returned from the API, save it to config
-                if device_token:
-                    try:
-                        config = load_config()
-                        if config.get("device_token") != device_token:
-                            config["device_token"] = device_token
-                            save_config(config)
-                            log("Device token updated from API response", None, "CONFIG")
-                    except Exception as e:
-                        log(f"Failed to save device token from API: {e}", None, "ERROR")
+            # If a device_token was returned from the API, save it to config
+            if device_token:
+                try:
+                    config = load_config()
+                    if config.get("device_token") != device_token:
+                        config["device_token"] = device_token
+                        save_config(config)
+                        log("Device token updated from API response", None, "CONFIG")
+                except Exception as e:
+                    log(f"Failed to save device token from API: {e}", None, "ERROR")
 
-                if success:
-                    # Only successes are cached: a failure must be re-checked next time,
-                    # otherwise one bad answer blocks app starts for TOKEN_CACHE_TTL
-                    _token_validation_cache[token_stripped] = (True, message, time.time())
-                    log(f"Token validated successfully: {message}", None, "CONFIG")
-                    return (True, message)
+            if success:
+                # Only successes are cached: a failure must be re-checked next time,
+                # otherwise one bad answer blocks app starts for TOKEN_CACHE_TTL
+                _token_validation_cache[token_stripped] = (True, message, time.time())
+                log(f"Token validated successfully: {message}", None, "CONFIG")
+                return (True, message)
 
-                # The API sometimes answers success=false for a transient server-side
-                # problem (e.g. "User validation error" right after a boot): ask again
-                # before reporting the token as invalid
-                if attempt < max_retries - 1:
-                    wait_time = 5 * (attempt + 1)  # 5s, 10s
-                    log(f"Token validation failed: {message}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
-                    await asyncio.sleep(wait_time)
-                    continue
+            # The API sometimes answers success=false for a transient server-side
+            # problem (e.g. "User validation error" right after a boot): ask again
+            # before reporting the token as invalid
+            if attempt < max_retries - 1:
+                wait_time = 5 * (attempt + 1)  # 5s, 10s
+                log(f"Token validation failed: {message}, retrying in {wait_time}s (attempt {attempt + 1}/{max_retries})", None, "WARN")
+                await asyncio.sleep(wait_time)
+                continue
 
-                _token_validation_cache.pop(token_stripped, None)
-                log(f"Token validation failed: {message}", None, "CONFIG")
-                return (False, message)
+            _token_validation_cache.pop(token_stripped, None)
+            log(f"Token validation failed: {message}", None, "CONFIG")
+            return (False, message)
 
         except httpx.TimeoutException:
             if attempt < max_retries - 1:
@@ -3748,7 +3999,7 @@ async def optimized_pogo_update_task():
 
 @dataclass
 class MapWorldConfig:
-    download_url: str = "https://protomines.ddns.net/apk/MapWorld-release.zip"
+    download_path: str = VPS_MAPWORLD_PATH  # on the server chosen by the VPS selection
     apk_dir: Path = BASE_DIR / "data" / "apks"
     apk_base_name: str = "mapworld"
     package_name: str = "com.github.furtif.furtifformaps"  # Adjust to actual MapWorld package
@@ -3925,39 +4176,45 @@ class MapWorldUpdater:
             log(f"Error creating backup: {e}", None, "ERROR")
             return None
 
+    @staticmethod
+    def _response_metadata(response: httpx.Response) -> Dict:
+        """File metadata from the response headers, with the server it came from"""
+        return {
+            "server": response.url.host,
+            "last_modified": response.headers.get("last-modified", ""),
+            "content_length": response.headers.get("content-length", ""),
+            "etag": response.headers.get("etag", "").strip('"')
+        }
+
     async def get_remote_metadata(self) -> Dict:
         """Cached metadata retrieval with exponential backoff"""
         now = datetime.datetime.now().timestamp()
         cache_valid_until = self._cache_timestamp + (self.config.cache_ttl_minutes * 60)
         
         # Return cached data if still valid
-        if self._metadata_cache and now < cache_valid_until:
+        if (self._metadata_cache and now < cache_valid_until
+                and self._metadata_cache.get("server") == get_active_vps()):
             log("Using cached metadata", None, "DEBUG")
             return self._metadata_cache
         
         for attempt in range(self.config.max_retries):
             try:
-                async with httpx.AsyncClient() as client:
-                    response = await client.head(
-                        self.config.download_url, 
-                        timeout=self.config.metadata_timeout
-                    )
-                    
-                    if response.status_code == 200:
-                        metadata = {
-                            "last_modified": response.headers.get("last-modified", ""),
-                            "content_length": response.headers.get("content-length", ""),
-                            "etag": response.headers.get("etag", "")
-                        }
-                        
-                        # Cache successful result
-                        self._metadata_cache = metadata
-                        self._cache_timestamp = now
-                        log("Successfully retrieved and cached metadata", None, "INFO")
-                        return metadata
-                    else:
-                        log(f"HTTP {response.status_code} when fetching metadata", None, "WARNING")
-                        
+                response = await vps_request(
+                    "HEAD", self.config.download_path, expect="file",
+                    timeout=self.config.metadata_timeout
+                )
+
+                if response.status_code == 200:
+                    metadata = self._response_metadata(response)
+
+                    # Cache successful result
+                    self._metadata_cache = metadata
+                    self._cache_timestamp = now
+                    log(f"Successfully retrieved and cached metadata from {metadata['server']}", None, "INFO")
+                    return metadata
+                else:
+                    log(f"HTTP {response.status_code} when fetching metadata", None, "WARNING")
+
             except httpx.TimeoutException:
                 log(f"Timeout on attempt {attempt + 1}/{self.config.max_retries}", None, "WARNING")
             except httpx.RequestError as e:
@@ -4006,14 +4263,19 @@ class MapWorldUpdater:
             if not remote_meta:
                 return False, "Could not retrieve remote metadata"
 
-            # ETag-based comparison: compare stored remote ETag vs current remote ETag
+            # ETag-based comparison: compare stored remote ETag vs current remote ETag.
+            # Main and Rescue give different ETags to the same file, so each server
+            # is only compared with its own ETag.
             if remote_meta.get("etag"):
-                remote_etag = remote_meta["etag"].strip('"')
-                stored_etag = self._load_stored_etag()
+                remote_etag = remote_meta["etag"]
+                state = self._load_download_state()
+                stored_etag = state.get("etags", {}).get(remote_meta["server"])
                 if stored_etag and stored_etag == remote_etag:
                     return False, "No updates available (ETag unchanged)"
                 if stored_etag:
                     return True, f"ETag mismatch: stored={stored_etag}, remote={remote_etag}"
+                if state.get("etags"):
+                    return self._compare_with_other_server(state, remote_meta, current_apk)
 
             # Fallback to timestamp and size comparison
             remote_modified_str = remote_meta.get("last_modified")
@@ -4038,22 +4300,86 @@ class MapWorldUpdater:
             log(f"Error checking for updates: {e}", None, "ERROR")
             return False, f"Error during update check: {str(e)}"
 
-    def _load_stored_etag(self) -> str:
-        """Loads the remote ETag stored after the last successful download"""
+    def _compare_with_other_server(self, state: Dict, remote_meta: Dict, current_apk: Path) -> Tuple[bool, str]:
+        """
+        Update check after a server change: the last download came from the other
+        server, so there is no ETag to compare. Avoids downloading the same build
+        again, or an older one if this server is not synchronized yet.
+        """
+        server = remote_meta["server"]
+        remote_modified = self._parse_last_modified(remote_meta.get("last_modified"))
+        stored_modified = self._parse_last_modified(state.get("last_modified"))
+        same_size = bool(state.get("content_length")) and state["content_length"] == remote_meta.get("content_length")
+
+        # Same size and copied to both servers within a day: same build
+        if same_size and (not remote_modified or not stored_modified
+                          or abs(remote_modified - stored_modified) < 86400):
+            state["etags"][server] = remote_meta["etag"]
+            self._save_download_state(state)
+            return False, f"No updates available (same build on {server})"
+
+        if remote_modified is None:
+            return True, f"Different file on {server}"
+        # ETag files written by older versions have no date: use the one of the local APK
+        if remote_modified > (stored_modified or current_apk.stat().st_mtime):
+            return True, f"Newer file on {server}: {datetime.datetime.fromtimestamp(remote_modified)}"
+        return False, f"No updates available (file on {server} is not newer)"
+
+    def _load_download_state(self) -> Dict:
+        """
+        Loads what is known about the last successful download:
+        {"etags": {server: etag}, "last_modified": ..., "content_length": ...}
+        """
         try:
             if self.config.etag_file.exists():
-                return self.config.etag_file.read_text().strip()
-        except Exception:
-            pass
-        return ""
+                content = self.config.etag_file.read_text().strip()
+                if content.startswith("{"):
+                    return json.loads(content)
+                if content:
+                    # Older versions stored only the ETag, always from the Main server
+                    return {"etags": {VPS_SERVERS["main"]["host"]: content}}
+        except Exception as e:
+            log(f"Could not read ETag: {e}", None, "WARNING")
+        return {}
 
-    def _save_stored_etag(self, etag: str):
-        """Saves the remote ETag after a successful download"""
+    def _save_download_state(self, state: Dict):
+        """Saves the state of the last successful download"""
         try:
             self.config.etag_file.parent.mkdir(parents=True, exist_ok=True)
-            self.config.etag_file.write_text(etag)
+            self.config.etag_file.write_text(json.dumps(state))
         except Exception as e:
             log(f"Could not save ETag: {e}", None, "WARNING")
+
+    async def _download_file(self, temp_path: Path, progress_callback=None) -> Tuple[int, Dict]:
+        """Downloads the MapWorld file to temp_path. Returns (bytes, metadata)"""
+        async def operation(base_url: str) -> Tuple[int, Dict]:
+            async with httpx.AsyncClient() as client:
+                async with client.stream(
+                    "GET",
+                    base_url + self.config.download_path,
+                    timeout=httpx.Timeout(self.config.download_timeout, connect=VPS_CONNECT_TIMEOUT)
+                ) as response:
+                    _ensure_vps_response(response, "file")
+                    response.raise_for_status()
+
+                    total_size = int(response.headers.get("content-length", 0))
+                    downloaded = 0
+
+                    with open(temp_path, "wb") as f:
+                        async for chunk in response.aiter_bytes(chunk_size=8192):
+                            f.write(chunk)
+                            downloaded += len(chunk)
+
+                            if progress_callback and total_size > 0:
+                                progress = (downloaded / total_size) * 100
+                                await progress_callback(progress)
+
+                    # APK and ZIP are both ZIP files: anything else is not MapWorld
+                    if not zipfile.is_zipfile(temp_path):
+                        raise VPSUnavailable("downloaded file is not a valid ZIP/APK")
+                    return downloaded, self._response_metadata(response)
+
+        return await vps_call(operation)
 
     async def download_mapworld(self, progress_callback=None, force_version: str = None) -> Tuple[bool, Optional[Path]]:
         """Async download with improved version detection"""
@@ -4070,45 +4396,32 @@ class MapWorldUpdater:
             # Try to extract version from URL or response headers first
             download_version = force_version
             
-            async with httpx.AsyncClient() as client:
-                # First, get headers to check for version hints
-                if not download_version:
-                    try:
-                        head_response = await client.head(self.config.download_url)
-                        content_disposition = head_response.headers.get('content-disposition', '')
-                        if 'filename=' in content_disposition:
-                            suggested_filename = content_disposition.split('filename=')[1].strip('"\'')
-                            log(f"Server suggested filename: {suggested_filename}", None, "DEBUG")
-                            
-                            # Try to extract version from suggested filename
-                            version_match = re.search(r'(\d+\.\d+(?:\.\d+)?)', suggested_filename)
-                            if version_match and self._is_valid_version(version_match.group(1)):
-                                download_version = version_match.group(1)
-                                log(f"Found version in server filename: {download_version}", None, "INFO")
-                    except Exception as e:
-                        log(f"Could not get version from headers: {e}", None, "DEBUG")
-                
-                # Download the file
-                download_etag = None
-                async with client.stream(
-                    "GET",
-                    self.config.download_url,
-                    timeout=self.config.download_timeout
-                ) as response:
-                    response.raise_for_status()
-                    download_etag = response.headers.get("etag", "").strip('"') or None
-
-                    total_size = int(response.headers.get("content-length", 0))
-                    downloaded = 0
-
-                    with open(temp_path, "wb") as f:
-                        async for chunk in response.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
-                            downloaded += len(chunk)
-
-                            if progress_callback and total_size > 0:
-                                progress = (downloaded / total_size) * 100
-                                await progress_callback(progress)
+            # First, get headers to check for version hints
+            if not download_version:
+                try:
+                    head_response = await vps_request(
+                        "HEAD", self.config.download_path, expect="file", timeout=5
+                    )
+                    content_disposition = head_response.headers.get('content-disposition', '')
+                    if 'filename=' in content_disposition:
+                        suggested_filename = content_disposition.split('filename=')[1].strip('"\'')
+                        log(f"Server suggested filename: {suggested_filename}", None, "DEBUG")
+                        
+                        # Try to extract version from suggested filename
+                        version_match = re.search(r'(\d+\.\d+(?:\.\d+)?)', suggested_filename)
+                        if version_match and self._is_valid_version(version_match.group(1)):
+                            download_version = version_match.group(1)
+                            log(f"Found version in server filename: {download_version}", None, "INFO")
+                except Exception as e:
+                    log(f"Could not get version from headers: {e}", None, "DEBUG")
+            
+            # Download the file
+            downloaded, metadata = await self._download_file(temp_path, progress_callback)
+            download_state = {
+                "etags": {metadata["server"]: metadata["etag"]} if metadata["etag"] else {},
+                "last_modified": metadata["last_modified"],
+                "content_length": metadata["content_length"]
+            }
 
             # Check if downloaded file is a ZIP containing an APK (e.g. MapWorld-release.zip)
             if zipfile.is_zipfile(temp_path):
@@ -4121,9 +4434,10 @@ class MapWorldUpdater:
                             extracted_apk_path = self.config.apk_dir / f"{self.config.apk_base_name}_temp_extracted.apk"
                             with zf.open(apk_name) as src, open(extracted_apk_path, 'wb') as dst:
                                 shutil.copyfileobj(src, dst)
-                            temp_path.unlink()
-                            extracted_apk_path.replace(temp_path)
-                            log(f"Successfully extracted APK from ZIP ({temp_path.stat().st_size} bytes)", None, "INFO")
+                    # Only once the ZIP is closed: Windows refuses to replace an open file
+                    if apk_files:
+                        extracted_apk_path.replace(temp_path)
+                        log(f"Successfully extracted APK from ZIP ({temp_path.stat().st_size} bytes)", None, "INFO")
                 except zipfile.BadZipFile:
                     log("Downloaded file appears corrupt, continuing with raw file", None, "WARNING")
 
@@ -4151,7 +4465,7 @@ class MapWorldUpdater:
             # If we still don't have a valid version, ask user or use current date
             if not self._is_valid_version(version_name):
                 # Check if there's a pattern in the download URL
-                url_version = re.search(r'(\d+\.\d+(?:\.\d+)?)', self.config.download_url)
+                url_version = re.search(r'(\d+\.\d+(?:\.\d+)?)', self.config.download_path)
                 if url_version and self._is_valid_version(url_version.group(1)):
                     version_name = url_version.group(1)
                     log(f"Found version in download URL: {version_name}", None, "INFO")
@@ -4180,8 +4494,8 @@ class MapWorldUpdater:
                     temp_path.unlink()
                     if backup_path and backup_path.exists():
                         backup_path.unlink()
-                    if download_etag:
-                        self._save_stored_etag(download_etag)
+                    if metadata["etag"]:
+                        self._save_download_state(download_state)
                     return True, final_path
                 else:
                     log(f"Same version but different size, updating file", None, "INFO")
@@ -4200,8 +4514,8 @@ class MapWorldUpdater:
                 backup_path.unlink()
                 log("Removed backup file after successful download", None, "DEBUG")
             
-            if download_etag:
-                self._save_stored_etag(download_etag)
+            if metadata["etag"]:
+                self._save_download_state(download_state)
             await self._notify_update_downloaded("MapWorld", version_name)
             return True, final_path
             
@@ -4474,6 +4788,8 @@ class MapWorldUpdater:
         """Async notification wrapper"""
         await notify_update_installed(device_name, device_ip, app_name, version)
 
+MAPWORLD_RETRY_DELAY = 300  # seconds before trying a failed MapWorld download again
+
 # Optimized Update Task
 async def mapworld_update_task():
     """Robust Auto-Update Task with version management and better error handling"""
@@ -4507,6 +4823,7 @@ async def mapworld_update_task():
                 download_success, apk_path = await updater.download_mapworld(log_progress)
                 if not download_success:
                     log("Download failed, skipping installation", None, "ERROR")
+                    await asyncio.sleep(MAPWORLD_RETRY_DELAY)  # never retry in a tight loop
                     continue
                 
                 # Log new version info
@@ -6542,6 +6859,7 @@ async def lifespan(app: FastAPI):
     asyncio.create_task(startup_apk_and_key_check())
     
     # Start background tasks
+    asyncio.create_task(vps_monitor_task())
     asyncio.create_task(update_api_status())
     asyncio.create_task(workers_live_task())
     asyncio.create_task(scheduled_update_task())
@@ -6834,8 +7152,28 @@ async def settings_page(request: Request):
     
     return templates.TemplateResponse(request, "settings.html", {
         "config": config,
-        "token_valid": token_valid
+        "token_valid": token_valid,
+        "vps_status": vps_manager.status()
     })
+
+@app.get("/api/vps-status")
+async def api_vps_status(request: Request):
+    """Selected VPS mode, active server and health of both servers"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    return vps_manager.status()
+
+@app.post("/settings/save-vps-mode")
+async def settings_save_vps_mode(request: Request, background_tasks: BackgroundTasks, vps_mode: str = Form(...)):
+    """Saves the VPS mode; it applies from the next request, without restart"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    if vps_mode not in VPS_MODES:
+        return JSONResponse({"error": "Invalid VPS mode"}, status_code=400)
+    vps_manager.set_mode(vps_mode)
+    # Refresh the health of both servers after answering, the page polls the result
+    background_tasks.add_task(vps_manager.check)
+    return vps_manager.status()
 
 @app.post("/settings/save-api", response_class=HTMLResponse)
 def settings_save_api(
