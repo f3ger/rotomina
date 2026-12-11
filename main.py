@@ -6,6 +6,7 @@ import asyncio
 import subprocess
 import httpx
 import zipfile
+from urllib.parse import quote
 import shutil
 import datetime
 import threading
@@ -406,35 +407,21 @@ class VersionManager:
             except Exception as e:
                 log(f"MITM version error: {str(e)}", device_id, "ERROR")
             
-            # Try Fix module
-            try:
-                fix_cmd = f'adb -s {device_id} shell "su -c \'cat /data/adb/modules/playintegrityfix/module.prop\'"'
-                fix_result = subprocess.run(fix_cmd, shell=True, capture_output=True, text=True, timeout=10)
-                if fix_result.returncode == 0 and fix_result.stdout:
-                    version_match = re.search(r'version=v?(\d+(?:\.\d+)?.*|v?\d+)', fix_result.stdout)
-                    if version_match:
-                        module_version = version_match.group(1).strip()
-                        version_info["module_version"] = f"Fix {module_version}"
+            # Try PlayIntegrity module (Fix or Fork, told apart by module.prop)
+            for module_id in PIF_MODULE_IDS:
+                try:
+                    module_cmd = f'adb -s {device_id} shell "su -c \'cat /data/adb/modules/{module_id}/module.prop\'"'
+                    module_result = subprocess.run(module_cmd, shell=True, capture_output=True, text=True, timeout=10)
+                    module_prop = parse_module_prop(module_result.stdout) if module_result.returncode == 0 else {}
+                    if module_prop.get("version"):
+                        version_info["module_version"] = f"{module_kind(module_prop)} {module_version_text(module_prop)}"
+                        version_info["module_prop"] = module_prop
                         log(f"Module: {version_info['module_version']}", device_id, "VERSION")
                         success = True
-            except Exception as e:
-                log(f"Fix module version error: {str(e)}", device_id, "ERROR")
-            
-            # Try Fork module if Fix not found
-            if version_info["module_version"] == "N/A":
-                try:
-                    fork_cmd = f'adb -s {device_id} shell "su -c \'cat /data/adb/modules/playintegrityfork/module.prop\'"'
-                    fork_result = subprocess.run(fork_cmd, shell=True, capture_output=True, text=True, timeout=10)
-                    if fork_result.returncode == 0 and fork_result.stdout:
-                        version_match = re.search(r'version=v?(\d+(?:\.\d+)?.*|v?\d+)', fork_result.stdout)
-                        if version_match:
-                            module_version = version_match.group(1).strip()
-                            version_info["module_version"] = f"Fork {module_version}"
-                            log(f"Module: {version_info['module_version']}", device_id, "VERSION")
-                            success = True
+                        break
                 except Exception as e:
-                    log(f"Fork module version error: {str(e)}", device_id, "ERROR")
-            
+                    log(f"Module version error ({module_id}): {str(e)}", device_id, "ERROR")
+
             # Update cache if we got at least one value
             if success:
                 with self.version_lock:
@@ -497,90 +484,6 @@ class VersionManager:
                 
         return devices_to_update
     
-def get_devices_needing_module_update(self, latest_version, module_type="fork"):
-        """
-        Finds devices needing a PlayIntegrityFork module update
-        
-        Args:
-            latest_version: The latest available module version
-            module_type: Deprecated, always uses "fork"
-            
-        Returns:
-            list: List of device IDs needing update
-        """
-        config = load_config()
-        devices_to_update = []
-        
-        log(f"Checking {len(config.get('devices', []))} devices for FORK module updates", None, "UPDATE")
-        
-        # Get a set of device IPs from the config for faster lookup
-        config_device_ips = {dev["ip"] for dev in config.get("devices", [])}
-        
-        for device in config.get("devices", []):
-            device_id = device["ip"]
-            
-            # Skip devices that are not in the config (this is a safety check)
-            if device_id not in config_device_ips:
-                log("Not found in config, skipping update check", device_id, "UPDATE")
-                continue
-            
-            # Check ADB connection only once per device
-            connected, error = check_adb_connection(device_id)
-            if not connected:
-                log(f"ADB not reachable, skipping update check: {error}", device_id, "UPDATE")
-                continue
-                
-            # Get version info from cache (no force refresh)
-            version_info = self.get_version_info(device_id, force_refresh=False)
-            
-            if not version_info:
-                log("No version information available", device_id, "VERSION")
-                continue
-                
-            installed_module = version_info.get("module_version", "N/A").strip()
-            
-            # Skip devices without any module installed
-            if installed_module == "N/A":
-                log("No PlayIntegrity module found, skipping", device_id, "UPDATE")
-                continue
-                
-            module_is_fork = "Fork" in installed_module
-            
-            # Skip devices with Fix module - only update Fork devices
-            if not module_is_fork:
-                log("Has Fix module, skipping (only Fork devices are updated)", device_id, "UPDATE")
-                continue
-            
-            # Extract current version
-            version_match = re.search(r'Fork\s+v?(\d+(?:\.\d+)?.*|v?\d+)', installed_module)
-                
-            if version_match:
-                current_version = version_match.group(1)
-                log(f"Module version: {current_version}, available: {latest_version}", device_id, "VERSION")
-                
-                # Compare version numbers
-                try:
-                    current_tuple = parse_version(current_version)
-                    new_tuple = parse_version(latest_version)
-                    
-                    if current_tuple < new_tuple:
-                        log(f"Update needed: {current_version} -> {latest_version}", device_id, "UPDATE")
-                        devices_to_update.append(device_id)
-                    else:
-                        log("Already has latest version, skipping update", device_id, "UPDATE")
-                except (ValueError, AttributeError):
-                    log("Invalid version format for comparison", device_id, "ERROR")
-            else:
-                log(f"Could not parse version from {installed_module}, scheduling update", device_id, "UPDATE")
-                devices_to_update.append(device_id)
-                
-        log(f"Found {len(devices_to_update)} devices needing FORK module update", None, "UPDATE")
-        
-        # Final verification that all devices to update are in the config
-        devices_to_update = [dev for dev in devices_to_update if dev in config_device_ips]
-        
-        return devices_to_update
-
 # Global instance
 version_manager = VersionManager()
 
@@ -3471,10 +3374,10 @@ async def reclaim_storage(device_id: str) -> bool:
         return False
 
 async def reboot_and_wait(device_id: str) -> bool:
-    """Reboots device to reclaim storage after uninstall, waits for reconnect."""
+    """Reboots device (storage reclaim, module installation), waits for reconnect and boot completion."""
     device_id = format_device_id(device_id)
     try:
-        log("Rebooting device to reclaim storage", device_id, "UPDATE")
+        log("Rebooting device", device_id, "UPDATE")
         adb_pool.execute_command(device_id, ["adb", "reboot"])
 
         # Invalidate ADB connection cache so ensure_connected actually checks
@@ -5317,6 +5220,74 @@ def list_mapworld_versions() -> None:
 PIF_MODULE_DIR = BASE_DIR / "data" / "modules" / "playintegrityfork"
 PIF_GITHUB_API = "https://api.github.com/repos/osm0sis/PlayIntegrityFork/releases?per_page=10"
 
+# Magisk ids used by the PlayIntegrity modules. Fix and Fork both install as
+# "playintegrityfix", so the folder does not tell which one is installed: the
+# name in module.prop does.
+PIF_MODULE_IDS = ("playintegrityfix", "playintegrityfork")
+
+def parse_module_prop(text: str) -> Dict[str, str]:
+    """Parses a Magisk module.prop (key=value lines)."""
+    prop = {}
+    for line in (text or "").splitlines():
+        key, separator, value = line.strip().partition("=")
+        if separator and key and not key.startswith("#"):
+            prop[key.strip()] = value.strip()
+    return prop
+
+def read_module_zip_prop(module_path) -> Dict[str, str]:
+    """Reads module.prop from a module ZIP, empty dict if it is not a usable Magisk module."""
+    try:
+        with zipfile.ZipFile(module_path, 'r') as zf:
+            prop = parse_module_prop(zf.read("module.prop").decode("utf-8", errors="ignore"))
+    except (OSError, KeyError, zipfile.BadZipFile) as e:
+        log(f"Cannot read module.prop from {module_path}: {e}", None, "ERROR")
+        return {}
+    # The id ends up in shell commands: only accept what Magisk itself allows
+    if not prop.get("version") or not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9._-]+', prop.get("id", "")):
+        log(f"Invalid module.prop in {module_path}", None, "ERROR")
+        return {}
+    return prop
+
+def module_kind(prop: Dict[str, str]) -> str:
+    """"Fork" (osm0sis) or "Fix" (chiteroman, KOWX712...), from the module name."""
+    return "Fork" if "fork" in prop.get("name", "").lower() else "Fix"
+
+def module_version_text(prop: Dict[str, str]) -> str:
+    """Module version without the leading "v"."""
+    return re.sub(r'^v(?=\d)', '', prop.get("version", ""))
+
+def is_same_module(prop_a: Dict[str, str], prop_b: Dict[str, str]) -> bool:
+    """
+    True when both module.prop belong to the same project: same kind and, when
+    both have an update URL, same GitHub owner.
+    """
+    if module_kind(prop_a) != module_kind(prop_b):
+        return False
+    owners = []
+    for prop in (prop_a, prop_b):
+        match = re.search(r'(?:/gh|githubusercontent\.com|github\.com)/([^/]+)/', prop.get("updateJson", ""))
+        owners.append(match.group(1).lower() if match else None)
+    return None in owners or owners[0] == owners[1]
+
+def module_needs_update(installed: str, latest: str, releases: list) -> bool:
+    """
+    Compares the installed version with the latest one of the same project.
+    releases is sorted by date: version numbers alone are not reliable, e.g.
+    KOWX712 went from v19.2 back to v4.3.
+    """
+    if installed in (latest, releases[0]["version"]):
+        return False
+    if any(release["version"] == installed for release in releases):
+        return True
+    return parse_version(installed) < parse_version(latest)
+
+def group_module_releases(versions: list) -> Dict[str, list]:
+    """Releases of each source repository, newest first."""
+    groups = {}
+    for version in versions:
+        groups.setdefault(version["source_repo"], []).append(version)
+    return groups
+
 # GitHub API cache for module versions
 github_api_cache = {}
 GITHUB_CACHE_TTL = 3600  # 1 hour cache
@@ -5327,10 +5298,14 @@ def clear_github_api_cache():
     github_api_cache.clear()
     log("GitHub API cache cleared", None, "CONFIG")
 
-async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
-    """Fetches available versions from a specific GitHub repo"""
+async def fetch_repo_versions(repo: str, source_name: str, max_retries: int = 3, errors: list = None):
+    """
+    Fetches available versions from a specific GitHub repo.
+    Use max_retries=1 when a user is waiting for the answer. The reason of a
+    failed request is added to errors, to tell it from a repo without releases.
+    """
+    errors = errors if errors is not None else []
     api_url = f"https://api.github.com/repos/{repo}/releases?per_page=10"
-    max_retries = 3
     timeout_values = [10, 15, 20]
     
     for attempt in range(max_retries):
@@ -5375,12 +5350,14 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
                             if not isinstance(assets, list):
                                 continue
                                 
-                            zip_asset = next(
+                            # Newest ZIP: a release can get a fixed build later (e.g. v4.7 and v4.7-1)
+                            zip_asset = max(
                                 (asset for asset in assets
-                                 if isinstance(asset, dict) and 
+                                 if isinstance(asset, dict) and
                                  asset.get("name", "").endswith(".zip") and
                                  asset.get("browser_download_url")),
-                                None
+                                key=lambda asset: asset.get("created_at") or "",
+                                default=None
                             )
                             
                             if zip_asset:
@@ -5388,9 +5365,10 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
                                     "version": version,
                                     "tag_name": tag_name,
                                     "published_at": published_at,
+                                    "release_url": f"https://github.com/{repo}/releases/tag/{quote(tag_name)}",
                                     "download_url": zip_asset.get("browser_download_url"),
                                     "filename": zip_asset.get("name"),
-                                    "module_type": module_type,
+                                    "module_type": "fork" if "fork" in zip_asset["name"].lower() else "fix",
                                     "source_name": source_name,
                                     "source_repo": repo
                                 })
@@ -5404,12 +5382,14 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
                         
                 elif response.status_code == 403:
                     log(f"GitHub API rate limit exceeded for {source_name}", None, "API")
+                    errors.append("GitHub API rate limit exceeded, try again later")
                     if attempt < max_retries - 1:
                         await asyncio.sleep(300)
                         continue
                         
                 elif response.status_code == 404:
                     log(f"GitHub repository not found: {repo}", None, "ERROR")
+                    errors.append("Repository not found")
                     return []
                     
                 else:
@@ -5427,11 +5407,30 @@ async def fetch_repo_versions(repo: str, source_name: str, module_type="fork"):
             await asyncio.sleep(wait_time)
     
     log(f"Failed to fetch versions from {source_name} after {max_retries} attempts", None, "ERROR")
+    if not errors:
+        errors.append("GitHub could not be reached")
     return []
 
-async def fetch_available_module_versions(module_type="fork"):
-    """Fetches available PlayIntegrityFork versions from all configured GitHub sources with caching"""
-    cache_key = "module_versions_fork"
+async def get_source_releases(repo: str, source_name: str) -> tuple:
+    """Returns (releases, error) of one source for the Settings page, using the cache when possible"""
+    now = time.time()
+    for key in ("module_versions", f"releases:{repo}"):
+        cached, timestamp = github_api_cache.get(key, ([], 0))
+        releases = [v for v in cached if v["source_repo"] == repo]
+        if releases and now - timestamp < GITHUB_CACHE_TTL:
+            return releases, None
+    
+    errors = []
+    releases = await fetch_repo_versions(repo, source_name, max_retries=1, errors=errors)
+    if errors:
+        return [], errors[0]
+    releases.sort(key=lambda x: x["published_at"] or "", reverse=True)
+    github_api_cache[f"releases:{repo}"] = (releases, now)
+    return releases, None
+
+async def fetch_available_module_versions():
+    """Fetches available PlayIntegrity modules from all enabled GitHub sources with caching, newest first"""
+    cache_key = "module_versions"
     current_time = time.time()
     
     # Check cache first
@@ -5460,7 +5459,7 @@ async def fetch_available_module_versions(module_type="fork"):
         repo = source.get("repo", "")
         name = source.get("name", repo)
         if repo:
-            tasks.append(fetch_repo_versions(repo, name, module_type))
+            tasks.append(fetch_repo_versions(repo, name))
     
     if tasks:
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -5470,9 +5469,10 @@ async def fetch_available_module_versions(module_type="fork"):
             elif isinstance(result, Exception):
                 log(f"Error fetching from source: {result}", None, "ERROR")
     
-    # Sort all versions by version number (newest first)
+    # Sort all versions by release date (newest first): version numbers of
+    # different projects cannot be compared
     if all_versions:
-        all_versions.sort(key=lambda x: parse_version(x["version"]), reverse=True)
+        all_versions.sort(key=lambda x: x["published_at"] or "", reverse=True)
         log(f"Total versions from all sources: {len(all_versions)}", None, "VERSION")
         # Cache the successful result
         github_api_cache[cache_key] = (all_versions, current_time)
@@ -5484,25 +5484,26 @@ async def fetch_available_module_versions(module_type="fork"):
 async def fetch_available_pif_versions():
     """
     Compatibility function to maintain backward compatibility with existing code.
-    Simply calls fetch_available_module_versions with 'fork' as the module type.
+    Simply calls fetch_available_module_versions.
     """
-    return await fetch_available_module_versions("fork")
+    return await fetch_available_module_versions()
 
 async def download_module_version(version_info):
-    """Downloads a PlayIntegrityFork version and saves it with the original filename"""
+    """Downloads a PlayIntegrity module and saves it with the original filename, in a folder per source"""
     try:
         version = version_info["version"]
         download_url = version_info["download_url"]
         filename = version_info["filename"]
         
-        module_dir = PIF_MODULE_DIR
+        module_dir = PIF_MODULE_DIR / version_info["source_repo"].replace("/", "_")
+        module_dir.mkdir(parents=True, exist_ok=True)
         module_path = module_dir / filename
         
         if module_path.exists():
-            log(f"FORK version {version} already downloaded", None, "UPDATE")
+            log(f"Module version {version} already downloaded", None, "UPDATE")
             return module_path
         
-        log(f"Downloading FORK version {version}", None, "UPDATE")
+        log(f"Downloading module version {version}", None, "UPDATE")
         async with httpx.AsyncClient(follow_redirects=True) as client:
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36",
@@ -5545,35 +5546,39 @@ async def download_module_version(version_info):
                 log("Downloaded file is not a valid ZIP", None, "ERROR")
                 module_path.unlink()
                 return None
+
+            if not read_module_zip_prop(module_path):
+                log("Downloaded file is not a Magisk module", None, "ERROR")
+                module_path.unlink()
+                return None
         
-        log(f"Downloaded FORK version {version}", None, "UPDATE")
+        log(f"Downloaded module version {version}", None, "UPDATE")
         return module_path
         
     except Exception as e:
-        log(f"Error downloading FORK version {version}: {str(e)}", None, "ERROR")
+        log(f"Error downloading module version {version}: {str(e)}", None, "ERROR")
         traceback.print_exc()
         return None
 
 async def get_all_module_versions_for_ui():
-    """Returns PlayIntegrityFork versions for UI display"""
-    fork_versions = await fetch_available_module_versions("fork")
-    
-    for version in fork_versions:
-        version["name"] = f"PlayIntegrityFork {version['version']}"
-    
+    """Returns the releases of all enabled sources for UI display, newest first"""
+    versions = await fetch_available_module_versions()
+
+    for version in versions:
+        version["name"] = f"PlayIntegrity{version['module_type'].capitalize()} {version['version']}"
+
     return {
-        "all": fork_versions,
-        "fork": fork_versions,
-        "preferred": "fork"
+        "all": versions,
+        "fork": [v for v in versions if v["module_type"] == "fork"],
+        "fix": [v for v in versions if v["module_type"] == "fix"],
+        "preferred": "all"
     }
 
 async def get_pif_versions_for_ui():
     """
-    Returns PlayIntegrityFork versions for UI.
+    Returns the available PlayIntegrity modules for UI, newest first.
     """
-    versions = await fetch_available_module_versions("fork")
-    versions.sort(key=lambda x: parse_version(x["version"]), reverse=True)
-    return versions
+    return await fetch_available_module_versions()
 
 async def fetch_pif_version(version_info):
     """Compatibility wrapper for download_module_version"""
@@ -5581,17 +5586,23 @@ async def fetch_pif_version(version_info):
 
 async def install_pif_module(device_ip: str, pif_module_path=None):
     """Compatibility wrapper for install_module_with_progress"""
-    return await install_module_with_progress(device_ip, pif_module_path, "fork")
+    return await install_module_with_progress(device_ip, pif_module_path)
 
 # Optimized Module Update Task
-def _scan_devices_for_module_update(config: dict, new_version: str) -> list:
+def _scan_devices_for_module_update(config: dict, targets: list) -> list:
     """
     Blocking, serial scan of all configured devices to find which ones need
-    a PlayIntegrityFork module update. Involves multiple ADB/subprocess calls
+    a PlayIntegrity module update. Involves multiple ADB/subprocess calls
     per device (connection check + up to 4 version lookups), so this must
     always be called via run_in_executor from async code - never inline on
     the event loop, or it will stall the entire server (including startup)
     for the duration of the whole scan.
+
+    targets: latest module of each enabled source, {"path", "prop", "releases"}.
+    A device is only updated with the module it already has (Fix or Fork):
+    replacing one with the other is left to the user, from the Status page.
+
+    Returns: list of (device_id, target)
     """
     devices_to_update = []
 
@@ -5604,105 +5615,88 @@ def _scan_devices_for_module_update(config: dict, new_version: str) -> list:
             continue
 
         version_info = version_manager.get_version_info(device_id, force_refresh=False)
-
-        if not version_info:
-            log("No version information available", device_id, "VERSION")
-            continue
-
-        installed_module = version_info.get("module_version", "N/A").strip()
+        installed_prop = (version_info or {}).get("module_prop")
 
         # Skip devices without any module installed
-        if installed_module == "N/A":
+        if not installed_prop:
             log("No PlayIntegrity module found, skipping", device_id, "UPDATE")
             continue
 
-        module_is_fork = "Fork" in installed_module
-
-        # Skip devices with Fix module - only update Fork devices
-        if not module_is_fork:
-            log("Has Fix module, skipping (only Fork devices are updated)", device_id, "UPDATE")
+        target = next((t for t in targets if is_same_module(installed_prop, t["prop"])), None)
+        if not target:
+            log(f"Installed module ({version_info['module_version']}) does not come from an enabled source, "
+                f"skipping - install it once from the Status page to switch", device_id, "UPDATE")
             continue
 
-        # Extract and compare versions
-        version_match = re.search(r'Fork\s+v?(\d+(?:\.\d+)?.*|v?\d+)', installed_module)
-
-        if version_match:
-            current_version = version_match.group(1)
-            try:
-                current_tuple = parse_version(current_version)
-                new_tuple = parse_version(new_version)
-
-                if current_tuple < new_tuple:
-                    log(f"Update needed: {current_version} -> {new_version}", device_id, "UPDATE")
-                    devices_to_update.append(device_id)
-            except (ValueError, AttributeError):
-                devices_to_update.append(device_id)
-        else:
-            devices_to_update.append(device_id)
+        installed = module_version_text(installed_prop)
+        latest = module_version_text(target["prop"])
+        if module_needs_update(installed, latest, target["releases"]):
+            log(f"Update needed: {installed} -> {latest}", device_id, "UPDATE")
+            devices_to_update.append((device_id, target))
 
     return devices_to_update
 
 
 async def optimized_module_update_task():
-    """Checks and installs PlayIntegrityFork updates with reduced version queries"""
+    """Checks and installs PlayIntegrity module updates from the enabled sources"""
     while True:
         try:
             config = load_config()
-            
-            log("Checking for PlayIntegrityFork updates...", None, "UPDATE")
 
-            versions = await fetch_available_module_versions("fork")
-            if not versions:
-                log("No valid FORK versions available, skipping check", None, "UPDATE")
-                await asyncio.sleep(3 * 3600)
-                continue
-                
-            latest_version = versions[0]
-            new_version = latest_version["version"]
+            log("Checking for PlayIntegrity module updates...", None, "UPDATE")
 
-            log(f"Latest FORK version available: {new_version}", None, "VERSION")
-                
-            module_path = await download_module_version(latest_version)
-            if not module_path:
-                log("Failed to download module, skipping update", None, "ERROR")
+            versions = await fetch_available_module_versions()
+
+            # Latest module of each enabled source
+            targets = []
+            for repo, releases in group_module_releases(versions).items():
+                log(f"Latest module version from {repo}: {releases[0]['version']}", None, "VERSION")
+                module_path = await download_module_version(releases[0])
+                if module_path:
+                    targets.append({
+                        "path": module_path,
+                        "prop": read_module_zip_prop(module_path),
+                        "releases": releases
+                    })
+
+            if not targets:
+                log("No module available from the enabled sources, skipping check", None, "UPDATE")
                 await asyncio.sleep(3 * 3600)
                 continue
 
             if not config.get("pif_auto_update_enabled", True):
-                log("FORK auto-update disabled, module downloaded but not installed", None, "UPDATE")
+                log("Module auto-update disabled, module downloaded but not installed", None, "UPDATE")
                 await asyncio.sleep(3 * 3600)
                 continue
 
             # Find devices needing update
             # Runs in a worker thread - see _scan_devices_for_module_update()
             # docstring for why this must never run directly on the event loop.
-            config_device_ips = {dev["ip"] for dev in config.get("devices", [])}
             loop = asyncio.get_event_loop()
             devices_to_update = await loop.run_in_executor(
-                None, _scan_devices_for_module_update, config, new_version
+                None, _scan_devices_for_module_update, config, targets
             )
 
             update_count = len(devices_to_update)
             if update_count > 0:
-                log(f"Installing FORK {new_version} on {update_count} devices", None, "UPDATE")
-                
-                for device_id in devices_to_update:
+                log(f"Installing module update on {update_count} devices", None, "UPDATE")
+
+                for device_id, target in devices_to_update:
                     try:
-                        log(f"Updating to FORK {new_version}", device_id, "UPDATE")
-                        await install_module_with_progress(device_id, module_path, "fork")
-                        
+                        await install_module_with_progress(device_id, target["path"])
+
                         # Mark device for version refresh
                         version_manager.mark_for_refresh(device_id)
 
                     except Exception as e:
                         log(f"Error installing module: {str(e)}", device_id, "ERROR")
-                
-                log("FORK update complete", None, "UPDATE")
-                
+
+                log("Module update complete", None, "UPDATE")
+
                 status_data = await get_status_data()
                 await ws_manager.broadcast(status_data)
             else:
-                log("All devices already have latest version, no updates needed", None, "UPDATE")
+                log("No module updates needed", None, "UPDATE")
 
         except Exception as e:
             log(f"Module Auto-Update Error: {str(e)}", None, "ERROR")
@@ -5711,186 +5705,155 @@ async def optimized_module_update_task():
 
         await asyncio.sleep(3 * 3600)
 
-async def install_module_with_progress(device_ip: str, module_path=None, module_type="fork"):
+async def install_module_with_progress(device_ip: str, module_path=None):
     """Installs a PIF module and sends a Discord notification if it fails."""
-    success = await _install_module_with_progress_impl(device_ip, module_path, module_type)
+    module_prop = read_module_zip_prop(module_path) if module_path else {}
+    success = await _install_module_with_progress_impl(device_ip, module_path, module_prop)
     if not success:
         await notify_update_failed(_device_name(device_ip), format_device_id(device_ip),
-                                   f"PlayIntegrity{module_type.capitalize()}",
+                                   f"PlayIntegrity{module_kind(module_prop)}",
                                    "module installation failed, see logs")
     return success
 
-async def _install_module_with_progress_impl(device_ip: str, module_path=None, module_type="fork"):
-    """Installs PlayIntegrityFork module with progress updates for the UI"""
+async def _install_module_with_progress_impl(device_ip: str, module_path, module_prop: Dict[str, str]):
+    """Installs a PlayIntegrity module (Fix or Fork) with progress updates for the UI"""
     global update_in_progress, current_progress
-    
-    def cleanup_installation():
-        """Helper function to clean up installation state"""
-        global update_in_progress, current_progress
-        update_in_progress = False
-        current_progress = 0
-        clear_device_update_status(device_ip)
-    
+
+    kind = module_kind(module_prop)
+    label = f"PlayIntegrity{kind}"
+    device_id = format_device_id(device_ip)
+    backup_dir = "/data/adb/rotomina_pif_backup"
+    backup_source = None  # module folder moved to backup_dir, to restore on failure
+
+    async def adb(*args):
+        """Runs an ADB command in a worker thread"""
+        return await asyncio.get_event_loop().run_in_executor(
+            None, adb_pool.execute_command, device_id, ["adb", *args]
+        )
+
+    async def su(command: str):
+        """Runs a root shell command on the device"""
+        return await adb("shell", f"su -c '{command}'")
+
+    def output_of(result) -> str:
+        return f"{result.stderr or ''}\n{result.stdout or ''}".strip()[-500:]
+
+    def is_expected(result) -> bool:
+        """True when the output is the module.prop of the module being installed"""
+        found = parse_module_prop(result.stdout)
+        return result.returncode == 0 and all(
+            found.get(key) == module_prop.get(key) for key in ("id", "version", "versionCode")
+        )
+
     try:
         # Mark device as in update
-        mark_device_in_update(device_ip, f"pif-{module_type}")
+        mark_device_in_update(device_ip, f"pif-{kind.lower()}")
 
         # Broadcast immediately so UI shows spinner
         status_data = await get_status_data()
         await ws_manager.broadcast(status_data)
 
-        device_id = format_device_id(device_ip)
-        log(f"Starting {module_type.upper()} module installation", device_ip, "UPDATE")
-        
         update_progress(5)
-        
+
         # Verify this device is in the config
         config = load_config()
         device_in_config = any(dev["ip"] == device_id for dev in config.get("devices", []))
         if not device_in_config:
             log("Not found in config, aborting module installation", device_id, "ERROR")
-            cleanup_installation()
             return False
-        
+
+        if not module_prop:
+            log(f"Not a valid module file: {module_path}", device_id, "ERROR")
+            return False
+
+        version = module_version_text(module_prop)
+        module_id = module_prop["id"]
+        module_dir = f"/data/adb/modules/{module_id}"
+        log(f"Starting {label} {version} installation", device_id, "UPDATE")
         update_progress(10)
-        
-        if not adb_pool.ensure_connected(device_id):
+
+        loop = asyncio.get_event_loop()
+        if not await loop.run_in_executor(None, adb_pool.ensure_connected, device_id):
             log("Cannot connect for module installation", device_id, "ERROR")
-            cleanup_installation()
             return False
-        
-        if module_path is None or not Path(module_path).exists():
-            log(f"Module file not found at {module_path}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        version = "unknown"
-        filename = Path(module_path).name
-        version_match = re.search(r'v?(\d+\.\d+)', filename)
-        if version_match:
-            version = version_match.group(1)
-        
-        device_details = get_device_details(device_ip)
+
+        device_details = await loop.run_in_executor(None, get_device_details, device_id)
         device_name = device_details.get("display_name", device_ip.split(":")[0])
 
         update_progress(15)
-        
-        # Remove existing modules (no reboot needed)
-        log("Removing existing modules", device_id, "UPDATE")
-        adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'rm -rf /data/adb/modules/playintegrityfix'"]
-        )
-        adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'rm -rf /data/adb/modules/playintegrityfork'"]
-        )
-        
-        update_progress(25)
-        log(f"Pushing {module_type.upper()} module", device_id, "UPDATE")
-        
-        push_result = adb_pool.execute_command(
-            device_id,
-            ["adb", "push", str(module_path), "/data/local/tmp/pif.zip"]
-        )
-        
-        if push_result.returncode != 0:
-            log(f"Failed to push module: {push_result.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        update_progress(40)
-        log(f"Installing {module_type.upper()} module", device_id, "UPDATE")
-        
-        # First check if Magisk is installed and available
-        magisk_check = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'magisk -v'"]
-        )
-        
-        if magisk_check.returncode != 0 or "not found" in magisk_check.stderr:
-            log(f"Magisk not available: {magisk_check.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        # Now install the module
-        install_result = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "su -c 'magisk --install-module /data/local/tmp/pif.zip'"]
-        )
-        
-        if install_result.returncode != 0:
-            log(f"Module installation failed: {install_result.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        update_progress(60)
-        
-        # Verify module was installed
-        module_dir = "/data/adb/modules/playintegrityfork"
-        verify_result = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", f"su -c 'ls -la {module_dir}'"]
-        )
-        
-        if verify_result.returncode != 0 or "No such file" in verify_result.stderr:
-            log(f"Module directory not found after installation: {verify_result.stderr}", device_id, "ERROR")
-            cleanup_installation()
-            return False
-        
-        # Clean up
-        adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", "rm /data/local/tmp/pif.zip"]
-        )
-        
-        update_progress(70)
-        log(f"Rebooting to apply {module_type.upper()} module", device_id, "UPDATE")
-        await notify_device_reboot(device_name, device_id, f"applying {module_type.upper()} module {version}")
-        
-        adb_pool.execute_command(device_id, ["adb", "reboot"])
 
-        # Wait for device to come back online after reboot
-        log("Waiting for device to come back online after reboot", device_id, "UPDATE")
-        device_back_online = False
-        for i in range(30):  # 5 minutes timeout
-            await asyncio.sleep(10)
-            update_progress(70 + (i * 0.8))  # Progress from 70 to 94
-            try:
-                if adb_pool.ensure_connected(device_id):
-                    log("Back online after reboot", device_id, "UPDATE")
-                    device_back_online = True
-                    break
-            except Exception as e:
-                log(f"Error checking connectivity: {str(e)}", device_id, "ERROR")
-                continue
-                
-        if not device_back_online:
+        # First check if Magisk is installed and available
+        magisk_check = await su("magisk -v")
+        if magisk_check.returncode != 0 or "not found" in output_of(magisk_check):
+            log(f"Magisk not available: {output_of(magisk_check)}", device_id, "ERROR")
+            return False
+
+        update_progress(25)
+        log(f"Pushing {label} module", device_id, "UPDATE")
+
+        push_result = await adb("push", str(module_path), "/data/local/tmp/pif.zip")
+        if push_result.returncode != 0:
+            log(f"Failed to push module: {output_of(push_result)}", device_id, "ERROR")
+            return False
+
+        update_progress(40)
+
+        # An update keeps the old folder, because the module installers copy the
+        # user's settings from it (e.g. custom.pif.prop). When Fix replaces Fork or
+        # vice versa those files do not fit, so the folder is moved away first.
+        installed = await su(f"cat {module_dir}/module.prop")
+        installed_prop = parse_module_prop(installed.stdout) if installed.returncode == 0 else {}
+        if installed_prop and not is_same_module(installed_prop, module_prop):
+            log(f"Replacing PlayIntegrity{module_kind(installed_prop)} with {label}", device_id, "UPDATE")
+            moved = await su(f"rm -rf {backup_dir} && mv {module_dir} {backup_dir}")
+            if moved.returncode != 0:
+                log(f"Could not move the old module away: {output_of(moved)}", device_id, "ERROR")
+                return False
+            backup_source = module_dir
+
+        log(f"Installing {label} module", device_id, "UPDATE")
+        install_result = await su("magisk --install-module /data/local/tmp/pif.zip")
+        if install_result.returncode != 0:
+            log(f"Module installation failed: {output_of(install_result)}", device_id, "ERROR")
+            return False
+
+        update_progress(60)
+
+        # Verify module was installed: until the reboot Magisk keeps it in modules_update
+        verify_result = await su(
+            f"cat /data/adb/modules_update/{module_id}/module.prop 2>/dev/null || cat {module_dir}/module.prop"
+        )
+        if not is_expected(verify_result):
+            log(f"Module not found after installation: {output_of(verify_result)}", device_id, "ERROR")
+            return False
+
+        # The new module is in place: remove what it replaces
+        backup_source = None
+        leftovers = [backup_dir] + [f"/data/adb/modules/{other}" for other in PIF_MODULE_IDS if other != module_id]
+        await su(f"rm -rf {' '.join(leftovers)}")
+        await adb("shell", "rm -f /data/local/tmp/pif.zip")
+
+        update_progress(70)
+        log(f"Rebooting to apply {label} module", device_id, "UPDATE")
+        await notify_device_reboot(device_name, device_id, f"applying {label} module {version}")
+
+        if not await reboot_and_wait(device_id):
             log("Did not come back online after reboot, installation status uncertain", device_id, "ERROR")
-            cleanup_installation()
             return False
-            
-        # Verify module is actually enabled
-        await asyncio.sleep(10)  # Give a moment for the system to stabilize
-        
+
         update_progress(95)
-        
-        # Final verification
-        final_verify = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", f"su -c 'cat {module_dir}/module.prop'"]
-        )
-        
-        if final_verify.returncode != 0 or "No such file" in final_verify.stderr:
-            log(f"Module not properly installed after reboot: {final_verify.stderr}", device_id, "ERROR")
-            cleanup_installation()
+
+        # Final verification, root access can take a moment after the boot
+        for attempt in range(6):
+            final_verify = await su(f"cat {module_dir}/module.prop")
+            if is_expected(final_verify):
+                break
+            await asyncio.sleep(5)
+        else:
+            log(f"Module not properly installed after reboot: {output_of(final_verify)}", device_id, "ERROR")
             return False
-            
-        module_enabled = adb_pool.execute_command(
-            device_id,
-            ["adb", "shell", f"su -c '[ -f {module_dir}/disable ] && echo disabled || echo enabled'"]
-        )
-        
+
+        module_enabled = await su(f"[ -f {module_dir}/disable ] && echo disabled || echo enabled")
         if "disabled" in module_enabled.stdout:
             log("Warning: Module is installed but appears to be disabled", device_id, "UPDATE")
 
@@ -5900,50 +5863,51 @@ async def _install_module_with_progress_impl(device_ip: str, module_path=None, m
 
         device_status_cache.clear()
         version_manager.mark_for_refresh(device_id)
-        log("FORK update successfully completed", device_id, "UPDATE")
-        
+        log(f"{label} {version} successfully installed", device_id, "UPDATE")
+
         # Clear GitHub API cache to ensure fresh version info on next check
         clear_github_api_cache()
 
         # Now that we've verified installation, send notification
-        await notify_update_installed(device_name, device_id, "PlayIntegrityFork", version)
-        
+        await notify_update_installed(device_name, device_id, label, version)
+
         status_data = await get_status_data()
         await ws_manager.broadcast(status_data)
-        
+
         update_progress(100)
         await asyncio.sleep(2)
-        
-        # Successful completion cleanup
-        update_in_progress = False
-        current_progress = 0
-        
+
         return True
-    
+
     except Exception as e:
         log(f"Module installation error: {str(e)}", device_ip, "ERROR")
         traceback.print_exc()
-        cleanup_installation()
         return False
-    
+
     finally:
+        if backup_source:
+            try:
+                restored = await su(f"rm -rf {backup_source} && mv {backup_dir} {backup_source}")
+                log("Previous module restored" if restored.returncode == 0
+                    else f"Could not restore the previous module: {output_of(restored)}", device_id, "UPDATE")
+            except Exception as e:
+                log(f"Could not restore the previous module: {e}", device_id, "ERROR")
         # Clear update status
+        update_in_progress = False
+        current_progress = 0
         clear_device_update_status(device_ip)
 
 def parse_version(v: str):
     """
     Parses a version string (e.g. "1.2.3" or "v1.2.3") into a tuple of integers.
+    Suffixes are ignored: "4.9-inject-s" is (4, 9, 0), "4.7-1-inject-s" is (4, 7, 1).
     If the string is not correctly formatted, an empty tuple is returned.
     """
     try:
-        v = v.strip().lstrip("v")
-        parts = []
-        for part in v.split('.'):
-            if part.isdigit():
-                parts.append(int(part))
-        
-        if not parts:
+        match = re.match(r'v?(\d+(?:[.-]\d+)*)', v.strip())
+        if not match:
             return ()
+        parts = [int(part) for part in re.split(r'[.-]', match.group(1))]
             
         while len(parts) < 3:
             parts.append(0)
@@ -7525,7 +7489,7 @@ def update_memory_threshold(request: Request, device_ip: str = Form(...), memory
     return RedirectResponse(url="/settings", status_code=302)
 
 @app.post("/pif/device-update", response_class=HTMLResponse)
-async def pif_device_update(request: Request, device_ip: str = Form(...), version: str = Form(...), module_type: str = Form("fork")):
+async def pif_device_update(request: Request, device_ip: str = Form(...), version: str = Form(...), module_type: str = Form("fork"), source_repo: str = Form("")):
     global update_in_progress, current_progress
 
     device_id = format_device_id(device_ip)
@@ -7537,12 +7501,13 @@ async def pif_device_update(request: Request, device_ip: str = Form(...), versio
         update_in_progress = True
         update_progress(10)
         
-        versions = await fetch_available_module_versions(module_type)
+        versions = await fetch_available_module_versions()
         update_progress(20)
         
         target_version = None
         for ver in versions:
-            if ver["version"] == version and ver["module_type"] == module_type:
+            if (ver["version"] == version and ver["module_type"] == module_type
+                    and (not source_repo or ver["source_repo"] == source_repo)):
                 target_version = ver
                 break
         
@@ -7564,7 +7529,7 @@ async def pif_device_update(request: Request, device_ip: str = Form(...), versio
         
         update_progress(60)
         
-        success = await install_module_with_progress(device_ip, module_file, module_type)
+        success = await install_module_with_progress(device_ip, module_file)
         
         if success:
             return RedirectResponse(url="/status?success=Module update completed", status_code=302)
@@ -7941,9 +7906,24 @@ def get_module_sources(request: Request):
     sources = config.get("pif_module_sources", [])
     return {"sources": sources}
 
+@app.get("/api/module-releases")
+async def api_module_releases(request: Request, repo: str):
+    """Releases of one configured module source"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    
+    source = next((s for s in load_config().get("pif_module_sources", []) if s.get("repo") == repo), None)
+    if not source:
+        return JSONResponse({"error": "Unknown module source"}, status_code=404)
+    
+    releases, error = await get_source_releases(repo, source.get("name", repo))
+    return {"releases": releases, "error": error}
+
 def extract_repo_from_url(url_or_repo: str) -> str:
     """Extract owner/repo from a GitHub URL or return the input if already in correct format"""
-    url_or_repo = url_or_repo.strip()
+    url_or_repo = re.split(r'[?#]', url_or_repo.strip())[0].rstrip("/")
+    if url_or_repo.endswith(".git"):
+        url_or_repo = url_or_repo[:-4]
     
     # If it's already in owner/repo format
     if "/" in url_or_repo and not url_or_repo.startswith("http") and len(url_or_repo.split("/")) == 2:
@@ -7959,8 +7939,23 @@ def extract_repo_from_url(url_or_repo: str) -> str:
     
     return url_or_repo  # Return as-is if we can't parse it
 
+async def check_module_source(repo: str, source_name: str) -> Optional[str]:
+    """Checks that the newest release of a repo is a PlayIntegrity module. Returns the problem, None if usable."""
+    releases, error = await get_source_releases(repo, source_name)
+    if error:
+        return error
+    if not releases:
+        return "No release with a module ZIP found in this repository"
+    module_path = await download_module_version(releases[0])
+    if not module_path:
+        return "The newest release could not be downloaded or is not a Magisk module"
+    if read_module_zip_prop(module_path).get("id") not in PIF_MODULE_IDS:
+        module_path.unlink(missing_ok=True)
+        return "The newest release is not a PlayIntegrity module"
+    return None
+
 @app.post("/settings/add-module-source", response_class=HTMLResponse)
-def add_module_source(
+async def add_module_source(
     request: Request,
     source_name: str = Form(...),
     source_repo: str = Form(...)
@@ -7969,18 +7964,25 @@ def add_module_source(
     if redirect := require_login(request):
         return redirect
     
-    config = load_config()
-    sources = config.get("pif_module_sources", [])
-    
     # Extract repo from URL if needed (handles both "owner/repo" and "https://github.com/owner/repo/...")
     repo = extract_repo_from_url(source_repo)
     
     # Validate repo format (owner/repo)
-    if "/" not in repo or len(repo.split("/")) != 2:
+    if not re.fullmatch(r'[A-Za-z0-9-]+/[A-Za-z0-9._-]+', repo):
         return RedirectResponse(url="/settings?error=Invalid+repo+format.+Use+owner/repo", status_code=302)
     
-    # Check if repo already exists
-    if any(s.get("repo") == repo for s in sources):
+    def already_exists(config):
+        return any(s.get("repo", "").lower() == repo.lower() for s in config.get("pif_module_sources", []))
+    
+    if not already_exists(load_config()):
+        if problem := await check_module_source(repo, source_name):
+            log(f"Module source {repo} not added: {problem}", None, "CONFIG")
+            return RedirectResponse(url=f"/settings?error={quote(f'{repo}: {problem}')}", status_code=302)
+    
+    # Read the config after the check, it can have changed meanwhile
+    config = load_config()
+    sources = config.get("pif_module_sources", [])
+    if already_exists(config):
         return RedirectResponse(url="/settings?error=Repository+already+exists", status_code=302)
     
     new_source = {
@@ -7997,7 +7999,7 @@ def add_module_source(
     clear_github_api_cache()
     
     log(f"Added module source: {source_name} ({repo})", None, "CONFIG")
-    return RedirectResponse(url="/settings", status_code=302)
+    return RedirectResponse(url=f"/settings?success={quote(f'Module source {source_name} added')}", status_code=302)
 
 @app.post("/settings/delete-module-source", response_class=HTMLResponse)
 def delete_module_source(request: Request, repo: str = Form(...)):
