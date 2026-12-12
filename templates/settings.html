@@ -424,6 +424,19 @@
                     </div>
                 </div>
             </div>
+
+            <div x-show="invalidTokenServers().length" style="display: none"
+                class="bg-red-900/30 border border-red-700 text-red-300 px-4 py-3 rounded text-sm">
+                <p class="font-medium">
+                    Device token not accepted by <span x-text="invalidTokenServers().join(' and ')"></span>.
+                </p>
+                <p class="mt-1">
+                    Ask for help on
+                    <a href="https://discord.com/channels/709943719863910461/1066553032478822483" target="_blank"
+                        rel="noopener noreferrer" class="text-blue-400 hover:underline">Discord</a>,
+                    then press Check again.
+                </p>
+            </div>
         </div>
     </div>
 
@@ -1573,6 +1586,13 @@
                 if (state === 'invalid') return 'bg-red-900/50 text-red-400';
                 if (state === 'unreachable') return 'bg-yellow-900/50 text-yellow-400';
                 return 'bg-gray-700 text-gray-400';
+            },
+
+            // Names of the servers that refuse the device token
+            invalidTokenServers() {
+                return ['main', 'rescue']
+                    .filter(key => (this.token.servers[key] || {}).state === 'invalid')
+                    .map(key => this.status.servers[key].name);
             },
 
             tokenMessage(key) {
