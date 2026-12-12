@@ -2,6 +2,11 @@
 
 {% block content %}
 <div x-data="settingsPage()" x-init="initAlerts()">
+    <div class="mb-6">
+        <h1 class="text-2xl font-semibold tracking-tight text-white">Settings</h1>
+        <p class="mt-2 text-sm text-gray-400">Devices, servers, notifications and updates</p>
+    </div>
+
     <!-- Success/error alerts -->
     {% if request.query_params.get('success') %}
     <div class="bg-green-900/30 border border-green-700 text-green-400 px-4 py-3 rounded mb-4 flex justify-between items-center"
@@ -43,9 +48,9 @@
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6">
         <div
             class="px-6 py-4 bg-gray-800/50 flex flex-col sm:flex-row sm:justify-between sm:items-center gap-3 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">Device Management</h2>
+            <h2 class="text-lg font-medium text-white">Device Management</h2>
             <button type="button"
-                class="bg-green-600 hover:bg-green-700 text-white px-4 py-2 rounded-md text-sm font-medium flex items-center justify-center w-full sm:w-auto"
+                class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-md text-sm font-medium flex items-center justify-center w-full sm:w-auto"
                 @click="showAddDeviceModal = true">
                 <svg class="h-5 w-5 mr-2" fill="none" viewBox="0 0 24 24" stroke="currentColor">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
@@ -306,7 +311,7 @@
     <!-- Device Token Section -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">Device Token</h2>
+            <h2 class="text-lg font-medium text-white">Device Token</h2>
         </div>
         <div class="p-6">
             <form action="/settings/save-device-token" method="post" class="space-y-4">
@@ -356,7 +361,7 @@
     <!-- VPS Server Selection -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6" x-data="vpsSelection()">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">VPS Server Selection</h2>
+            <h2 class="text-lg font-medium text-white">VPS Server Selection</h2>
         </div>
         <div class="p-6 space-y-4">
             <div>
@@ -443,7 +448,7 @@
     <!-- API Settings -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">API Settings</h2>
+            <h2 class="text-lg font-medium text-white">API Settings</h2>
         </div>
         <div class="p-6">
             <form action="/settings/save-api" method="post" class="space-y-4">
@@ -488,7 +493,7 @@
     <!-- Discord Notifications -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6" x-data="{ showDiscordAdvanced: false }">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700 flex items-center justify-between">
-            <h2 class="text-xl font-medium text-white">Discord Notifications</h2>
+            <h2 class="text-lg font-medium text-white">Discord Notifications</h2>
             <button type="button" @click="showDiscordAdvanced = !showDiscordAdvanced"
                 class="text-sm text-blue-400 hover:text-blue-300 flex items-center gap-1">
                 <span x-text="showDiscordAdvanced ? 'Hide Advanced' : 'Advanced Settings'"></span>
@@ -518,7 +523,7 @@
                 <div x-show="showDiscordAdvanced" x-transition class="pt-4 border-t border-gray-700 space-y-4">
                     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6">
                         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700 flex items-center justify-between flex-wrap gap-3">
-                            <h2 class="text-xl font-medium text-white">Discord Bot</h2>
+                            <h2 class="text-lg font-medium text-white">Discord Bot</h2>
                             <div class="flex items-center gap-3">
                                 <span x-show="discordStatus !== null" class="px-2 py-1 rounded-full text-xs font-medium flex items-center gap-1"
                                     :class="{
@@ -633,7 +638,7 @@
     <!-- Auto-Update Settings -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">Automatic Update Configuration</h2>
+            <h2 class="text-lg font-medium text-white">Automatic Update Configuration</h2>
         </div>
         <div class="p-6">
             <div class="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -869,7 +874,7 @@
     <!-- Manual APK Upload -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6" x-data="apkUpload()">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">Manual PoGO APK Upload</h2>
+            <h2 class="text-lg font-medium text-white">Manual PoGO APK Upload</h2>
         </div>
         <div class="p-6">
             <p class="text-sm text-gray-400 mb-4">
@@ -991,7 +996,7 @@
     <!-- Cache Management -->
     <div class="bg-dark-800 shadow-lg rounded-lg overflow-hidden mb-6">
         <div class="px-6 py-4 bg-gray-800/50 border-b border-gray-700">
-            <h2 class="text-xl font-medium text-white">Clear Cache</h2>
+            <h2 class="text-lg font-medium text-white">Clear Cache</h2>
         </div>
         <div class="p-6">
             <button type="button" @click="clearCache()"

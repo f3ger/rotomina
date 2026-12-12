@@ -444,10 +444,10 @@ class VersionManager:
 
     def get_devices_needing_pogo_update(self, latest_version):
         """
-        Finds devices needing a PoGo update
+        Finds Google devices needing a PoGo update (the auto-update only has Google APKs)
         
         Args:
-            latest_version: The latest available PoGo version
+            latest_version: The latest available Google PoGo version
             
         Returns:
             list: List of device IDs needing update
@@ -457,6 +457,10 @@ class VersionManager:
         
         for device in config.get("devices", []):
             device_id = device["ip"]
+            
+            if pogo_type_of_device(device) != "google":
+                log("Samsung PoGo, skipping Google auto-update", device_id, "UPDATE")
+                continue
             
             # Check ADB connection only once per device
             connected, error = check_adb_connection(device_id)
@@ -825,7 +829,7 @@ async def start_discord_bot():
                 return False
         return True
 
-    @tree.command(name="update_pogo", description="Update PoGo on all devices")
+    @tree.command(name="update_pogo", description="Update PoGo on all Google devices")
     async def _cmd_update_pogo(interaction: discord.Interaction):
         if not _check_permissions(interaction):
             await interaction.response.send_message("Not authorized.", ephemeral=True)
@@ -838,9 +842,9 @@ async def start_discord_bot():
         async def _run():
             try:
                 cfg = load_config()
-                device_ips = [d["ip"] for d in cfg.get("devices", [])]
-                versions = get_available_versions()
-                if not versions:
+                device_ips = [d["ip"] for d in cfg.get("devices", []) if pogo_type_of_device(d) == "google"]
+                versions = get_available_versions("google")
+                if not versions.get("latest"):
                     await interaction.followup.send("❌ Error: No versions available.")
                     return
                 entry = versions["latest"]
@@ -1654,6 +1658,16 @@ def format_device_id(device_id: str) -> str:
         return f"{device_id}:5555"
     
     return device_id
+
+SAMSUNG_POGO_PACKAGE = "com.nianticlabs.pokemongo.ares"
+
+def pogo_type_of_package(package: Optional[str]) -> str:
+    """APK type of a PoGo package: the Galaxy Store build has its own package name"""
+    return "samsung" if package == SAMSUNG_POGO_PACKAGE else "google"
+
+def pogo_type_of_device(device: dict) -> str:
+    """APK type ("google" or "samsung") of a device entry from config.json"""
+    return pogo_type_of_package((device.get("furtif_config") or {}).get("PackageName"))
 
 def get_device_package_name(device_id: str) -> str:
     """
@@ -3027,7 +3041,7 @@ def ensure_latest_apk_downloaded() -> Optional[str]:
         The version string if a new APK was downloaded, otherwise None.
     """
     APK_DIR.mkdir(parents=True, exist_ok=True)
-    versions = get_available_versions()
+    versions = get_available_versions("google")
     
     if not versions.get("latest"):
         log("No latest version information available", None, "VERSION")
@@ -3759,13 +3773,18 @@ async def run_device_setup(setup_id: str, device_id: str, start_step: str = "adb
             task.update({"step": "pogo_setup", "step_label": step_labels["pogo_setup"], "progress": 35})
 
             try:
-                # Get available versions from mirror
+                # Get available versions of the PoGo type this device uses
                 task.update({"step_label": "Fetching available PoGo versions..."})
-                versions = await loop.run_in_executor(None, get_available_versions)
+                pogo_package = await loop.run_in_executor(None, get_device_package_name, device_id)
+                apk_type = pogo_type_of_package(pogo_package)
+                versions = await loop.run_in_executor(None, get_available_versions, apk_type)
                 latest_info = versions.get("latest", {})
 
                 if not latest_info:
-                    task["results"]["pogo"] = "Could not fetch version info from mirror"
+                    task["results"]["pogo"] = (
+                        "No Samsung APK uploaded" if apk_type == "samsung"
+                        else "Could not fetch version info from mirror"
+                    )
                 else:
                     latest_version = latest_info.get("version", "N/A")
                     pogo_installed = task["results"].get("installed_pogo", "N/A")
@@ -3773,19 +3792,23 @@ async def run_device_setup(setup_id: str, device_id: str, start_step: str = "adb
                     if pogo_installed == latest_version:
                         task["results"]["pogo"] = f"Already up to date (v{pogo_installed})"
                     else:
-                        # Need to download/install
-                        target_file = APK_DIR / latest_info["filename"]
-                        if not target_file.exists():
-                            task.update({"step_label": f"Downloading PoGo v{latest_version}...", "progress": 40})
-                            APK_DIR.mkdir(parents=True, exist_ok=True)
-                            await loop.run_in_executor(None, download_apk, latest_info)
+                        if apk_type == "samsung":
+                            # Local single .apk, nothing to download or extract
+                            install_path = S_APK_DIR / latest_info["filename"]
+                        else:
+                            # Need to download/install
+                            target_file = APK_DIR / latest_info["filename"]
+                            if not target_file.exists():
+                                task.update({"step_label": f"Downloading PoGo v{latest_version}...", "progress": 40})
+                                APK_DIR.mkdir(parents=True, exist_ok=True)
+                                await loop.run_in_executor(None, download_apk, latest_info)
 
-                        task.update({"step_label": f"Extracting PoGo v{latest_version}...", "progress": 50})
-                        extract_path = EXTRACT_DIR / latest_version
-                        await loop.run_in_executor(None, unzip_apk, target_file, extract_path)
+                            task.update({"step_label": f"Extracting PoGo v{latest_version}...", "progress": 50})
+                            install_path = EXTRACT_DIR / latest_version
+                            await loop.run_in_executor(None, unzip_apk, target_file, install_path)
 
                         task.update({"step_label": f"Installing PoGo v{latest_version}...", "progress": 55})
-                        install_success = await optimized_perform_installation(device_id, extract_path)
+                        install_success = await optimized_perform_installation(device_id, install_path, apk_type)
 
                         if install_success:
                             task["results"]["pogo"] = f"Installed v{latest_version}"
@@ -3874,7 +3897,7 @@ async def optimized_pogo_update_task():
             
             # Get versions and download latest version
             get_available_versions.cache_clear()
-            versions = get_available_versions()
+            versions = get_available_versions("google")
             
             if not versions.get("latest"):
                 log("No valid PoGO version available, skipping check", None, "UPDATE")
@@ -6755,6 +6778,7 @@ async def get_status_data(apk_type: str = "google"):
             "adb_error": status.get("adb_error", ""),
             "is_alive": status["is_alive"],
             "pogo": details.get("pogo_version", "N/A"),
+            "pogo_type": pogo_type_of_device(dev),
             "mitm": details.get("mitm_version", "N/A"),
             "module": details.get("module_version", "N/A"),
             "mem_free": status.get("mem_free", 0),
@@ -7113,6 +7137,7 @@ async def status_page(request: Request, apk_type: str = "google"):
             "status": status.get("adb_status", False),
             "is_alive": status["is_alive"],
             "pogo": details.get("pogo_version", "N/A"),
+            "pogo_type": pogo_type_of_device(dev),
             "mitm": details.get("mitm_version", "N/A"),
             "module": details.get("module_version", "N/A"),
             "mem_free": mem_free_value,
@@ -7739,7 +7764,10 @@ async def pogo_update(request: Request, apk_type: str = Form("google")):
         apk_type = "google"
     
     config = load_config()
-    device_ips = [dev["ip"] for dev in config.get("devices", [])]
+    # Only devices of the selected type: a Google APK never goes to a Samsung device or vice versa
+    device_ips = [dev["ip"] for dev in config.get("devices", []) if pogo_type_of_device(dev) == apk_type]
+    if not device_ips:
+        return RedirectResponse(url=f"/status?error=No {apk_type} devices found", status_code=302)
     
     versions = get_available_versions(apk_type)
     if not versions or not versions.get("latest"):
