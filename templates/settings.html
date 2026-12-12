@@ -393,6 +393,12 @@
                         <div class="mt-1 text-xs text-gray-400" x-text="status.servers[key].host"></div>
                         <div x-show="status.servers[key].error" class="mt-1 text-xs text-red-400 break-words"
                             x-text="status.servers[key].error"></div>
+                        <div class="mt-3 pt-3 border-t border-gray-700 flex items-center justify-between gap-2">
+                            <span class="text-xs text-gray-400">Device Token</span>
+                            <span class="px-2 py-1 text-xs rounded-full" :class="tokenClass(key)"
+                                :title="token.servers[key] ? token.servers[key].message : ''" x-text="tokenText(key)"></span>
+                        </div>
+                        <div x-show="tokenMessage(key)" class="mt-1 text-xs text-gray-400 break-words" x-text="tokenMessage(key)"></div>
                     </div>
                 </template>
                 <div class="bg-gray-800/40 border border-gray-700 rounded-lg p-4">
@@ -403,6 +409,19 @@
                             x-text="status.active === 'main' ? 'Main' : 'Rescue'"></span>
                     </div>
                     <div class="mt-1 text-xs text-gray-400" x-text="status.active_host"></div>
+                    <div class="mt-3 pt-3 border-t border-gray-700 flex items-center justify-between gap-2">
+                        <span class="text-xs text-gray-400">Device Token</span>
+                        <span class="px-2 py-1 text-xs rounded-full" :class="tokenClass(status.active)"
+                            :title="token.servers[status.active] ? token.servers[status.active].message : ''"
+                            x-text="tokenText(status.active)"></span>
+                    </div>
+                    <div class="mt-2 flex items-center justify-between gap-2">
+                        <span class="text-xs text-gray-400"
+                            x-text="token.checked_at ? 'Token checked ' + new Date(token.checked_at * 1000).toLocaleTimeString() : 'Token not checked'"></span>
+                        <button type="button" @click="loadToken(true)" :disabled="tokenLoading"
+                            class="text-xs text-blue-400 hover:text-blue-300 disabled:opacity-50"
+                            x-text="tokenLoading ? 'Checking...' : 'Check'"></button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -1520,10 +1539,45 @@
             saving: false,
             saved: false,
             error: '',
+            token: { checked_at: null, servers: {} },
+            tokenLoading: false,
 
             init() {
                 // Keep the server status up to date while the page is open
                 setInterval(() => this.load(), 10000);
+                // The token is checked only on demand: each check is logged by the servers
+                this.loadToken(false);
+            },
+
+            async loadToken(refresh) {
+                this.tokenLoading = true;
+                try {
+                    const res = await fetch('/api/vps-token-status' + (refresh ? '?refresh=true' : ''));
+                    if (res.ok) this.token = await res.json();
+                } catch (e) {
+                    // Keep the last known status
+                } finally {
+                    this.tokenLoading = false;
+                }
+            },
+
+            tokenText(key) {
+                const server = this.token.servers[key];
+                if (!server) return this.tokenLoading ? 'Checking...' : 'Unknown';
+                return { valid: 'Valid', invalid: 'Invalid', unreachable: 'Unreachable', not_set: 'Not Set' }[server.state] || 'Unknown';
+            },
+
+            tokenClass(key) {
+                const state = (this.token.servers[key] || {}).state;
+                if (state === 'valid') return 'bg-green-900/50 text-green-400';
+                if (state === 'invalid') return 'bg-red-900/50 text-red-400';
+                if (state === 'unreachable') return 'bg-yellow-900/50 text-yellow-400';
+                return 'bg-gray-700 text-gray-400';
+            },
+
+            tokenMessage(key) {
+                const server = this.token.servers[key];
+                return server && server.state !== 'valid' && server.state !== 'not_set' ? server.message : '';
             },
 
             async load() {
