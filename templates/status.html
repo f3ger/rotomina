@@ -7,82 +7,78 @@
     data-pif-auto-update-enabled="{% if config.pif_auto_update_enabled %}true{% else %}false{% endif %}"
     data-apk-type="{{ apk_type }}">
     <!-- Header with status information -->
-    <div class="flex flex-col gap-4 sm:flex-row sm:justify-between sm:items-center mb-6">
+    <div class="flex flex-col gap-4 lg:flex-row lg:justify-between lg:items-center mb-6">
         <div class="min-w-0">
-            <h1 class="text-2xl font-bold text-white">
-                Device Overview
-                <span class="relative inline-flex h-3 w-3 ml-2"
-                    :class="connection.status === 'connected' ? 'bg-green-500' : (connection.status === 'connecting' ? 'bg-yellow-500' : 'bg-red-500')"
-                    x-tooltip="connection.status">
-                    <span class="animate-ping absolute inline-flex h-full w-full rounded-full opacity-75"
-                        :class="connection.status === 'connected' ? 'bg-green-400' : (connection.status === 'connecting' ? 'bg-yellow-400' : 'bg-red-400')"></span>
+            <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <h1 class="text-2xl font-semibold tracking-tight text-white">Device Overview</h1>
+                <span class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full text-xs font-medium" role="status"
+                    :class="connection.status === 'connected' ? 'bg-green-500/10 text-green-400' : (connection.status === 'connecting' ? 'bg-yellow-500/10 text-yellow-400' : 'bg-red-500/10 text-red-400')">
+                    <span class="h-2 w-2 rounded-full bg-current" aria-hidden="true"
+                        :class="{ 'animate-pulse': connection.status === 'connecting' }"></span>
+                    <span x-text="connection.statusText"></span>
                 </span>
-                <span class="inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium"
-                    :class="connection.status === 'connected' ? 'bg-green-100 text-green-800' : (connection.status === 'connecting' ? 'bg-yellow-100 text-yellow-800' : 'bg-red-100 text-red-800')"
-                    x-text="connection.statusText"></span>
-                <span class="hidden sm:inline text-sm text-gray-400 ml-2"
-                    x-text="'Last updated: ' + lastUpdated"></span>
-            </h1>
-
-            <div class="sm:hidden text-sm text-gray-400" x-text="'Last updated: ' + lastUpdated"></div>
-        </div>
-
-        <div class="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-3">
-            <!-- APK Type Selector with Version -->
-            <div class="relative flex items-center gap-2">
-                <div class="pointer-events-none absolute inset-y-0 left-0 flex items-center pl-2">
-                    <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white text-xs font-bold leading-none" :class="apkType === 'google' ? 'bg-blue-600' : 'bg-purple-600'" :title="apkType === 'google' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'" x-text="apkType === 'google' ? 'G' : 'S'"></span>
-                </div>
-                <select x-model="apkType" @change="changeApkType()" aria-label="APK type"
-                    class="appearance-none border text-white text-sm rounded-md pl-9 pr-8 py-2 focus:outline-none focus:ring-2 focus:border-blue-500"
-                    :class="apkType === 'google' ? 'bg-blue-900/50 border-blue-600 focus:ring-blue-500' : 'bg-purple-900/50 border-purple-600 focus:ring-purple-500'">
-                    <option value="google">Google - .apkm</option>
-                    <option value="samsung">Samsung - .apk</option>
-                </select>
-                <div class="pointer-events-none absolute inset-y-0 right-0 flex items-center px-2 text-gray-400">
-                    <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7"/>
-                    </svg>
-                </div>
             </div>
 
-            <button type="button" @click="pogoUpdateAll()"
-                class="inline-flex items-center px-4 py-2 border border-transparent text-sm font-medium rounded-md shadow-sm text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500">
-                <span>PoGo Update All</span>
-            </button>
+            <div class="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-gray-400">
+                <span>Last updated <span class="tabular-nums text-gray-300" x-text="lastUpdated"></span></span>
+                <span class="inline-flex items-center gap-1.5">
+                    PIF updates
+                    <span class="px-2 py-0.5 rounded text-xs font-medium"
+                        :class="pifAutoUpdateEnabled ? 'bg-green-500/10 text-green-400' : 'bg-white/10 text-gray-300'"
+                        x-text="pifAutoUpdateEnabled ? 'Automatic' : 'Manual'"></span>
+                </span>
+                <span class="inline-flex items-center gap-1.5">
+                    PoGo updates
+                    <span class="px-2 py-0.5 rounded text-xs font-medium"
+                        :class="pogoAutoUpdateEnabled ? 'bg-green-500/10 text-green-400' : 'bg-white/10 text-gray-300'"
+                        x-text="pogoAutoUpdateEnabled ? 'Automatic' : 'Manual'"></span>
+                </span>
+            </div>
+        </div>
 
-            <button type="button" @click="refreshData()"
-                class="inline-flex items-center px-4 py-2 border border-gray-700 text-sm font-medium rounded-md text-gray-200 bg-gray-800 hover:bg-gray-700 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-gray-500">
-                <svg xmlns="http://www.w3.org/2000/svg" class="h-5 w-5 mr-2" fill="none" viewBox="0 0 24 24"
-                    stroke="currentColor" :class="{ 'animate-spin': isRefreshing }">
+        <div class="flex flex-wrap items-center gap-3 flex-none">
+            <!-- APK type joined to the action that uses it -->
+            <div class="flex flex-1 sm:flex-none h-10 rounded-md">
+                <div class="relative flex-1 sm:flex-none">
+                    <span class="pointer-events-none absolute inset-y-0 left-3 hidden sm:flex items-center" aria-hidden="true">
+                        <span class="inline-flex items-center justify-center w-5 h-5 rounded-full text-white text-xs font-bold leading-none"
+                            :class="apkType === 'google' ? 'bg-blue-600' : 'bg-purple-600'"
+                            x-text="apkType === 'google' ? 'G' : 'S'"></span>
+                    </span>
+                    <select x-model="apkType" @change="changeApkType()" aria-label="APK type"
+                        class="appearance-none h-full w-full bg-dark-800 border border-r-0 border-white/10 text-gray-100 text-sm rounded-l-md pl-3 pr-7 sm:pl-10 sm:pr-9 hover:bg-white/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-blue-500 transition-colors">
+                        <option value="google" class="bg-dark-800">Google (.apkm)</option>
+                        <option value="samsung" class="bg-dark-800">Samsung (.apk)</option>
+                    </select>
+                    <span class="pointer-events-none absolute inset-y-0 right-2 sm:right-3 flex items-center text-gray-400" aria-hidden="true">
+                        <svg class="h-4 w-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M19 9l-7 7-7-7" />
+                        </svg>
+                    </span>
+                </div>
+                <button type="button" @click="pogoUpdateAll()"
+                    class="inline-flex items-center px-4 whitespace-nowrap text-sm font-medium rounded-r-md text-white bg-blue-600 hover:bg-blue-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white transition-colors">
+                    PoGo Update All
+                </button>
+            </div>
+
+            <button type="button" @click="refreshData()" aria-label="Refresh"
+                class="inline-flex items-center justify-center gap-2 h-10 px-3 sm:px-4 border border-white/10 text-sm font-medium rounded-md text-gray-200 bg-dark-800 hover:bg-white/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 transition-colors">
+                <svg xmlns="http://www.w3.org/2000/svg" class="h-4 w-4" fill="none" viewBox="0 0 24 24"
+                    stroke="currentColor" :class="{ 'animate-spin': isRefreshing }" aria-hidden="true">
                     <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                         d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                 </svg>
-                Refresh
+                <span class="hidden sm:inline">Refresh</span>
             </button>
-        </div>
-    </div>
-
-    <!-- Update status indicators -->
-    <div class="flex flex-col sm:flex-row sm:justify-end mb-4">
-        <div class="flex flex-col sm:flex-row gap-2 sm:gap-2 w-full sm:w-auto">
-            <span
-                class="inline-flex items-center justify-between px-3 py-1 rounded-md text-sm font-medium w-full sm:w-auto"
-                :class="pifAutoUpdateEnabled ? 'bg-green-900/30 text-green-400 border border-green-700' : 'bg-red-900/30 text-red-400 border border-red-700'">
-                PIF Updates: <span x-text="pifAutoUpdateEnabled ? 'Automatic' : 'Manual'" class="ml-1"></span>
-            </span>
-
-            <span
-                class="inline-flex items-center justify-between px-3 py-1 rounded-md text-sm font-medium w-full sm:w-auto"
-                :class="pogoAutoUpdateEnabled ? 'bg-green-900/30 text-green-400 border border-green-700' : 'bg-red-900/30 text-red-400 border border-red-700'">
-                PoGO Updates: <span x-text="pogoAutoUpdateEnabled ? 'Automatic' : 'Manual'" class="ml-1"></span>
-            </span>
         </div>
     </div>
 
     <!-- Mobile cards (sm and down) -->
     <div class="md:hidden space-y-3">
-        <template x-for="device in sortedDevices" :key="device.ip">
+        <div x-show="devices.length > 0 && visibleDevices().length === 0" x-text="`No ${apkType === 'google' ? 'Google' : 'Samsung'} devices`"
+            class="bg-dark-800 border border-gray-700 rounded-lg p-8 text-center text-sm text-gray-400"></div>
+        <template x-for="device in visibleDevices()" :key="device.ip">
             <div class="bg-dark-800 border border-gray-700 rounded-lg p-4">
                 <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
@@ -105,10 +101,10 @@
                         <div class="text-xs text-gray-400">PoGo</div>
                         <div class="text-gray-200 text-sm inline-flex items-center gap-1.5">
                                 <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white"
-                                    :class="apkType === 'google' ? 'bg-blue-600' : 'bg-purple-600'"
-                                    :title="apkType === 'google' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'"
-                                    :aria-label="apkType === 'google' ? 'Google APK' : 'Samsung APK'">
-                                    <span class="text-xs font-bold leading-none" aria-hidden="true" x-text="apkType === 'google' ? 'G' : 'S'"></span>
+                                    :class="device.pogo_type !== 'samsung' ? 'bg-blue-600' : 'bg-purple-600'"
+                                    :title="device.pogo_type !== 'samsung' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'"
+                                    :aria-label="device.pogo_type !== 'samsung' ? 'Google APK' : 'Samsung APK'">
+                                    <span class="text-xs font-bold leading-none" aria-hidden="true" x-text="device.pogo_type !== 'samsung' ? 'G' : 'S'"></span>
                                 </span>
                                 <span x-text="device.pogo"></span>
                         </div>
@@ -162,17 +158,15 @@
                         <div x-show="open" @click.away="open = false"
                             class="origin-top-left absolute left-0 mt-2 w-48 rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-20">
                             <div class="py-1 divide-y divide-gray-700">
-                                <template x-for="version in pogoVersions" :key="`${version.type_label}-${version.version}`">
-                                    <button type="button" @click="apkType = version.apk_type; updateDevicePogo(device.ip, version.version)"
+                                <template x-for="version in pogoVersionsFor(device)" :key="`${version.type_label}-${version.version}`">
+                                    <button type="button" @click="updateDevicePogo(device.ip, version.version, version.apk_type)"
                                         class="px-4 py-2 text-sm text-gray-300 hover:bg-gray-800 w-full text-left flex items-center gap-2">
                                         <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white text-xs font-bold leading-none" :class="version.apk_type === 'google' ? 'bg-blue-600' : 'bg-purple-600'" :title="version.apk_type === 'google' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'" x-text="version.apk_type === 'google' ? 'G' : 'S'"></span>
                                         <span class="flex-1" x-text="version.version"></span>
                                     </button>
                                 </template>
-                                <template x-if="pogoVersions.length === 0">
-                                    <div class="px-4 py-2 text-sm text-gray-500 text-center">
-                                        Loading versions...
-                                    </div>
+                                <template x-if="pogoVersionsFor(device).length === 0">
+                                    <div class="px-4 py-2 text-sm text-gray-500 text-center" x-text="pogoVersionsLoaded ? `No ${device.pogo_type !== 'samsung' ? 'Google' : 'Samsung'} versions` : 'Loading versions...'"></div>
                                 </template>
                             </div>
                         </div>
@@ -414,7 +408,7 @@
                     </tr>
                 </thead>
                 <tbody class="bg-dark-800 divide-y divide-gray-700">
-                    <template x-for="device in sortedDevices" :key="device.ip">
+                    <template x-for="device in visibleDevices()" :key="device.ip">
                         <tr class="hover:bg-gray-800/70 transition-colors">
                             <td class="px-4 sm:px-6 py-4 whitespace-nowrap text-sm font-medium text-gray-100">
                                 <div x-text="device.display_name"></div>
@@ -488,10 +482,10 @@
                             <td class="px-4 sm:px-6 py-4 whitespace-nowrap text-gray-300">
                                 <div class="inline-flex items-center gap-1.5">
                                 <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white"
-                                    :class="apkType === 'google' ? 'bg-blue-600' : 'bg-purple-600'"
-                                    :title="apkType === 'google' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'"
-                                    :aria-label="apkType === 'google' ? 'Google APK' : 'Samsung APK'">
-                                    <span class="text-xs font-bold leading-none" aria-hidden="true" x-text="apkType === 'google' ? 'G' : 'S'"></span>
+                                    :class="device.pogo_type !== 'samsung' ? 'bg-blue-600' : 'bg-purple-600'"
+                                    :title="device.pogo_type !== 'samsung' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'"
+                                    :aria-label="device.pogo_type !== 'samsung' ? 'Google APK' : 'Samsung APK'">
+                                    <span class="text-xs font-bold leading-none" aria-hidden="true" x-text="device.pogo_type !== 'samsung' ? 'G' : 'S'"></span>
                                 </span>
                                 <span x-text="device.pogo"></span>
                                 </div>
@@ -515,15 +509,15 @@
                                         <div x-show="open" x-cloak @click.away="open = false" :style="menuStyle"
                                             class="fixed rounded-md shadow-lg bg-gray-900 ring-1 ring-black ring-opacity-5 z-50">
                                             <div class="py-1 divide-y divide-gray-700 max-h-72 overflow-y-auto">
-                                                <template x-for="version in pogoVersions" :key="`${version.type_label}-${version.version}`">
-                                                    <button type="button" @click="open = false; apkType = version.apk_type; updateDevicePogo(device.ip, version.version)"
+                                                <template x-for="version in pogoVersionsFor(device)" :key="`${version.type_label}-${version.version}`">
+                                                    <button type="button" @click="open = false; updateDevicePogo(device.ip, version.version, version.apk_type)"
                                                         class="px-4 py-2 text-sm text-gray-300 hover:bg-gray-800 w-full text-left flex items-center gap-2">
                                                         <span class="inline-flex items-center justify-center w-5 h-5 rounded-full flex-none text-white text-xs font-bold leading-none" :class="version.apk_type === 'google' ? 'bg-blue-600' : 'bg-purple-600'" :title="version.apk_type === 'google' ? 'Google APK (.apkm)' : 'Samsung APK (.apk)'" x-text="version.apk_type === 'google' ? 'G' : 'S'"></span>
                                                         <span class="flex-1" x-text="version.version"></span>
                                                     </button>
                                                 </template>
-                                                <template x-if="pogoVersions.length === 0">
-                                                    <div class="px-4 py-2 text-sm text-gray-500 text-center">Loading versions...</div>
+                                                <template x-if="pogoVersionsFor(device).length === 0">
+                                                    <div class="px-4 py-2 text-sm text-gray-500 text-center" x-text="pogoVersionsLoaded ? `No ${device.pogo_type !== 'samsung' ? 'Google' : 'Samsung'} versions` : 'Loading versions...'"></div>
                                                 </template>
                                             </div>
                                         </div>
@@ -591,6 +585,9 @@
                             </td>
                         </tr>
                     </template>
+                    <tr x-show="devices.length > 0 && visibleDevices().length === 0">
+                        <td colspan="12" class="px-6 py-10 text-center text-sm text-gray-400" x-text="`No ${apkType === 'google' ? 'Google' : 'Samsung'} devices`"></td>
+                    </tr>
                 </tbody>
             </table>
         </div>
@@ -671,6 +668,7 @@
             pogoLatest: "N/A",
             pogoPrevious: "N/A",
             pogoVersions: [],
+            pogoVersionsLoaded: false,
             pogoAutoUpdateEnabled: false,
             pifAutoUpdateEnabled: false,
             apkType: 'google',
@@ -706,7 +704,7 @@
                         this.pogoPrevious = el.dataset.pogoPrevious || this.pogoPrevious;
                         this.pogoAutoUpdateEnabled = el.dataset.pogoAutoUpdateEnabled === 'true';
                         this.pifAutoUpdateEnabled = el.dataset.pifAutoUpdateEnabled === 'true';
-                        this.apkType = el.dataset.apkType || 'google';
+                        this.apkType = this.initialApkType(el.dataset.apkType);
                     }
                 } catch (e) {
                     console.error('Error initializing status page data:', e);
@@ -724,11 +722,23 @@
                     .then(response => response.json())
                     .then(data => {
                         this.pogoVersions = data.versions || [];
+                        this.pogoVersionsLoaded = true;
                         console.log('Loaded PoGO versions:', this.pogoVersions);
                     })
                     .catch(error => {
                         console.error('Error loading PoGO versions:', error);
                     });
+            },
+
+            // Devices of the type chosen in the selector (Google or Samsung)
+            visibleDevices() {
+                return this.sortedDevices.filter(d => (d.pogo_type === 'samsung' ? 'samsung' : 'google') === this.apkType);
+            },
+
+            // PoGo versions matching the device's own type (G: Google, S: Samsung)
+            pogoVersionsFor(device) {
+                const type = device.pogo_type === 'samsung' ? 'samsung' : 'google';
+                return this.pogoVersions.filter(v => v.apk_type === type);
             },
 
             // Initialize websocket connection
@@ -848,12 +858,29 @@
                 }
             },
 
-            // Change APK type and reload page with new type
+            // An explicit ?apk_type= wins, then the last choice made in this browser
+            initialApkType(serverType) {
+                let type = serverType;
+                if (!new URLSearchParams(window.location.search).has('apk_type')) {
+                    try {
+                        type = localStorage.getItem('apkType') || serverType;
+                    } catch (e) {
+                        // storage unavailable
+                    }
+                }
+                return type === 'samsung' ? 'samsung' : 'google';
+            },
+
+            // Remember the selected APK type (the status data does not depend on it)
             changeApkType() {
-                // Navigate to same page with new apk_type parameter
+                try {
+                    localStorage.setItem('apkType', this.apkType);
+                } catch (e) {
+                    // storage unavailable
+                }
                 const url = new URL(window.location);
                 url.searchParams.set('apk_type', this.apkType);
-                window.location.href = url.toString();
+                window.history.replaceState(null, '', url);
             },
 
             // Refresh data using AJAX
@@ -901,10 +928,8 @@
                 this.pogoPrevious = data.pogo_previous || "N/A";
                 this.pogoAutoUpdateEnabled = data.pogo_auto_update_enabled;
                 this.pifAutoUpdateEnabled = data.pif_auto_update_enabled;
-                // Preserve current apkType from server response or keep current
-                if (data.apk_type && data.apk_type !== this.apkType) {
-                    this.apkType = data.apk_type;
-                }
+                // data.apk_type is ignored on purpose: broadcasts go to every client and
+                // always say "google", so it would overwrite the user's selection.
                 this.lastUpdated = new Date().toLocaleTimeString();
 
                 // Update sort
@@ -1147,6 +1172,11 @@
 
             // PoGo Update All button
             pogoUpdateAll() {
+                // The server only updates devices of the selected type
+                if (this.visibleDevices().length === 0) {
+                    alert(`No ${this.apkType === 'google' ? 'Google' : 'Samsung'} devices`);
+                    return;
+                }
                 this.showUpdateModal = true;
 
                 const formData = new FormData();
@@ -1173,13 +1203,13 @@
             },
 
             // Update PoGo on single device
-            updateDevicePogo(deviceIp, version) {
+            updateDevicePogo(deviceIp, version, apkType) {
                 this.showUpdateModal = true;
 
                 const formData = new FormData();
                 formData.append('device_ip', deviceIp);
                 formData.append('version', version);
-                formData.append('apk_type', this.apkType);
+                formData.append('apk_type', apkType);
 
                 fetch('/pogo/device-update', {
                     method: 'POST',

@@ -51,6 +51,19 @@
                             600: '#2563eb',
                             700: '#1d4ed8',
                         },
+                        // Neutral grays, matching the dark surfaces on every page
+                        gray: {
+                            50: '#fafafa',
+                            100: '#f5f5f5',
+                            200: '#e5e5e5',
+                            300: '#d4d4d4',
+                            400: '#a3a3a3',
+                            500: '#737373',
+                            600: '#525252',
+                            700: '#363636',
+                            800: '#262626',
+                            900: '#171717',
+                        },
                         dark: {
                             800: '#1e1e1e',
                             900: '#121212'
@@ -70,6 +83,12 @@
 
     <!-- Custom styles -->
     <style>
+        /* Always reserve the scrollbar so the header does not shift between pages */
+        html {
+            color-scheme: dark;
+            overflow-y: scroll;
+        }
+
         [x-cloak] {
             display: none !important;
         }
@@ -79,66 +98,69 @@
 <body class="bg-dark-900 text-gray-100 min-h-screen">
     <div class="flex flex-col min-h-screen">
         <!-- Navigation -->
-        <nav class="bg-dark-800 shadow-lg" x-data="{ mobileOpen: false }" @keydown.escape.window="mobileOpen = false">
-            <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-                <div class="flex justify-between h-16">
-                    <div class="flex items-center">
+        {% set nav_links = [('/status', 'Status'), ('/settings', 'Settings')] %}
+        {% set logged_in = request.session.get("logged_in") %}
+        <nav class="sticky top-0 z-40 bg-dark-800 border-b border-white/10" x-data="{ mobileOpen: false }"
+            @keydown.escape.window="mobileOpen = false" @click.outside="mobileOpen = false">
+            <div class="container mx-auto px-4">
+                <div class="flex items-center justify-between h-14">
+                    <div class="flex items-center gap-8">
                         <a href="/"
-                            class="flex items-center text-xl font-bold text-white hover:text-gray-300 transition-colors">
-                            <img src="/static/assets/favicon.png" alt="Rotomina" class="h-6 w-6 mr-2">
+                            class="flex items-center gap-2.5 text-lg font-semibold tracking-tight text-white hover:text-gray-300 transition-colors">
+                            <img src="/static/assets/favicon.png" alt="" class="h-7 w-7 rounded-md">
                             Rotomina
                         </a>
+
+                        <div class="hidden md:flex items-center gap-1">
+                            {% for href, label in nav_links %}
+                            <a href="{{ href }}" {% if request.url.path == href %}aria-current="page"{% endif %}
+                                class="{% if request.url.path == href %}bg-white/10 text-white{% else %}text-gray-400 hover:bg-white/5 hover:text-white{% endif %} px-3 py-1.5 rounded-md text-sm font-medium transition-colors">{{ label }}</a>
+                            {% endfor %}
+                        </div>
                     </div>
 
-                    <div class="hidden md:flex ml-10 items-center space-x-4">
-                        <a href="/status"
-                            class="{% if request.url.path == '/status' %}bg-gray-700 text-white{% else %}text-gray-300 hover:bg-gray-700 hover:text-white{% endif %} px-3 py-2 rounded-md text-sm font-medium">Status</a>
-                        <a href="/settings"
-                            class="{% if request.url.path == '/settings' %}bg-gray-700 text-white{% else %}text-gray-300 hover:bg-gray-700 hover:text-white{% endif %} px-3 py-2 rounded-md text-sm font-medium">Settings</a>
-                    </div>
-
-                    <div class="hidden md:flex items-center">
-                        {% if request.session.get("logged_in") %}
-                        <span class="text-gray-300 mr-4">Welcome <strong>{{ request.session.get("username")
-                                }}</strong></span>
+                    {% if logged_in %}
+                    <div class="hidden md:flex items-center gap-3 text-sm">
+                        <span class="flex items-center gap-2 text-gray-200">
+                            <span aria-hidden="true"
+                                class="inline-flex items-center justify-center h-7 w-7 rounded-full bg-white/10 text-xs font-semibold uppercase">{{ (request.session.get("username") or "?")[0] }}</span>
+                            {{ request.session.get("username") }}
+                        </span>
+                        <span class="h-5 w-px bg-white/10" aria-hidden="true"></span>
                         <a href="/logout"
-                            class="text-gray-300 hover:bg-gray-700 hover:text-white px-3 py-2 rounded-md text-sm font-medium">Logout</a>
-                        {% endif %}
+                            class="text-gray-400 hover:bg-white/5 hover:text-white px-3 py-1.5 rounded-md font-medium transition-colors">Logout</a>
                     </div>
+                    {% endif %}
 
-                    <div class="flex items-center md:hidden">
-                        <button type="button"
-                            class="inline-flex items-center justify-center p-2 rounded-md text-gray-300 hover:text-white hover:bg-gray-700 focus:outline-none"
-                            @click="mobileOpen = !mobileOpen" :aria-expanded="mobileOpen.toString()"
-                            aria-controls="mobile-nav">
-                            <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                x-show="!mobileOpen">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M4 6h16M4 12h16M4 18h16" />
-                            </svg>
-                            <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"
-                                x-show="mobileOpen">
-                                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
-                                    d="M6 18L18 6M6 6l12 12" />
-                            </svg>
-                        </button>
-                    </div>
+                    <button type="button" aria-label="Menu"
+                        class="md:hidden inline-flex items-center justify-center p-2 -mr-2 rounded-md text-gray-300 hover:text-white hover:bg-white/5 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
+                        @click="mobileOpen = !mobileOpen" :aria-expanded="mobileOpen.toString()"
+                        aria-controls="mobile-nav">
+                        <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                            x-show="!mobileOpen">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M4 6h16M4 12h16M4 18h16" />
+                        </svg>
+                        <svg class="h-6 w-6" fill="none" viewBox="0 0 24 24" stroke="currentColor"
+                            x-show="mobileOpen" x-cloak>
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
+                                d="M6 18L18 6M6 6l12 12" />
+                        </svg>
+                    </button>
                 </div>
 
-                <div id="mobile-nav" class="md:hidden" x-show="mobileOpen" x-cloak @click.away="mobileOpen = false">
-                    <div class="pt-2 pb-3 space-y-1 border-t border-gray-700">
-                        {% if request.session.get("logged_in") %}
-                        <div class="px-3 pt-2 text-sm text-gray-400" x-text="''"></div>
-                        <div class="px-3 py-2 text-sm text-gray-300">Welcome <strong>{{ request.session.get("username")
-                                }}</strong></div>
+                <div id="mobile-nav" class="md:hidden border-t border-white/10 py-2 space-y-1" x-show="mobileOpen" x-cloak>
+                    {% for href, label in nav_links %}
+                    <a href="{{ href }}" {% if request.url.path == href %}aria-current="page"{% endif %}
+                        class="{% if request.url.path == href %}bg-white/10 text-white{% else %}text-gray-300 hover:bg-white/5 hover:text-white{% endif %} block px-3 py-2 rounded-md text-base font-medium">{{ label }}</a>
+                    {% endfor %}
+                    {% if logged_in %}
+                    <div class="flex items-center justify-between border-t border-white/10 pt-2 pl-3">
+                        <span class="text-sm text-gray-400">{{ request.session.get("username") }}</span>
                         <a href="/logout"
-                            class="text-gray-300 hover:bg-gray-700 hover:text-white block px-3 py-2 rounded-md text-base font-medium">Logout</a>
-                        {% endif %}
-                        <a href="/status"
-                            class="{% if request.url.path == '/status' %}bg-gray-700 text-white{% else %}text-gray-300 hover:bg-gray-700 hover:text-white{% endif %} block px-3 py-2 rounded-md text-base font-medium">Status</a>
-                        <a href="/settings"
-                            class="{% if request.url.path == '/settings' %}bg-gray-700 text-white{% else %}text-gray-300 hover:bg-gray-700 hover:text-white{% endif %} block px-3 py-2 rounded-md text-base font-medium">Settings</a>
+                            class="text-gray-300 hover:bg-white/5 hover:text-white px-3 py-2 rounded-md text-sm font-medium">Logout</a>
                     </div>
+                    {% endif %}
                 </div>
             </div>
         </nav>
