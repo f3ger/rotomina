@@ -16,6 +16,7 @@ import os
 import platform
 import requests
 import base64
+import hashlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from functools import wraps
@@ -1358,6 +1359,43 @@ async def vps_request(method: str, path: str, expect: str, timeout: float, **kwa
         if e.response is not None and e.response.status_code != 200:
             return e.response
         raise
+
+
+# Device token status on each server, for the Settings page. Every validation is
+# logged by the server (Discord message, updated_at), so it is only done when the
+# page asks for it and kept VPS_TOKEN_STATUS_TTL seconds.
+VPS_TOKEN_STATUS_TTL = 300
+_vps_token_status: Dict[str, object] = {"token": None, "checked_at": 0.0, "servers": {}}
+
+
+async def check_token_on_server(key: str, token: str) -> dict:
+    """Validates the token on one given server, without fallback, cache or saving anything."""
+    try:
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                f"https://{VPS_SERVERS[key]['host']}{VPS_TOKEN_PATH}",
+                json={"encoded_token": token},
+                timeout=httpx.Timeout(15, connect=VPS_CONNECT_TIMEOUT)
+            )
+        _ensure_vps_response(response, "api")
+        body = response.json()
+        return {"state": "valid" if body.get("success") else "invalid", "message": str(body.get("message", ""))}
+    except (httpx.RequestError, VPSUnavailable) as e:
+        return {"state": "unreachable", "message": str(e) or type(e).__name__}
+
+
+async def get_vps_token_status(refresh: bool = False) -> dict:
+    """Token status on both servers, from the cache unless it is older than the TTL or refresh is asked."""
+    token = load_config().get("device_token", "").strip()
+    if not token:
+        return {"checked_at": None, "servers": {key: {"state": "not_set", "message": ""} for key in VPS_SERVERS}}
+    token_id = hashlib.sha256(token.encode()).hexdigest()
+    cache = _vps_token_status
+    if refresh or cache["token"] != token_id or time.time() - cache["checked_at"] > VPS_TOKEN_STATUS_TTL:
+        keys = list(VPS_SERVERS)
+        results = await asyncio.gather(*(check_token_on_server(key, token) for key in keys))
+        cache.update(token=token_id, checked_at=time.time(), servers=dict(zip(keys, results)))
+    return {"checked_at": cache["checked_at"], "servers": cache["servers"]}
 
 
 async def vps_monitor_task():
@@ -7127,6 +7165,13 @@ async def api_vps_status(request: Request):
     if not is_logged_in(request):
         return JSONResponse({"error": "Not authenticated"}, status_code=401)
     return vps_manager.status()
+
+@app.get("/api/vps-token-status")
+async def api_vps_token_status(request: Request, refresh: bool = False):
+    """Device token status on each server"""
+    if not is_logged_in(request):
+        return JSONResponse({"error": "Not authenticated"}, status_code=401)
+    return await get_vps_token_status(refresh)
 
 @app.post("/settings/save-vps-mode")
 async def settings_save_vps_mode(request: Request, background_tasks: BackgroundTasks, vps_mode: str = Form(...)):
